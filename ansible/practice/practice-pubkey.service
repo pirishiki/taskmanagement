@@ -1,0 +1,13 @@
+# 練習用の箱の起動のたびに、ec2-user の錠前（SSH の公開鍵）を置く（練習用の箱にだけ置く）
+#   公開鍵は compose.yml の環境変数 PRACTICE_PUBKEY で渡す（人ごとにちがうので、箱の設計図には入れない）。
+#   systemd は箱の環境変数をサービスに渡さないので、最初のプログラム（/proc/1）の環境変数から読む
+[Unit]
+Description=練習用の箱：ec2-user の SSH の公開鍵を置く
+Before=sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'set -euo pipefail; key=$(tr "\\0" "\\n" < /proc/1/environ | sed -n "s/^PRACTICE_PUBKEY=//p"); if [ -z "$key" ]; then echo "PRACTICE_PUBKEY がありません（compose.yml の先頭を見る）" >&2; exit 1; fi; install -o ec2-user -g ec2-user -m 600 /dev/null /home/ec2-user/.ssh/authorized_keys; printf "%%s\\n" "$key" > /home/ec2-user/.ssh/authorized_keys'
+
+[Install]
+WantedBy=multi-user.target

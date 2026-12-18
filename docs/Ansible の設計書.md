@@ -66,6 +66,7 @@ ansible/
     Dockerfile           … 練習用の箱（Amazon Linux 2023＋systemd＋sshd＋Java＋Nginx＋偽の金庫）
     fake-aws             … 偽の金庫（練習用の箱にだけ置く）
     fake-cloud-init      … 偽の cloud-init（練習用の箱にだけ置く。3.3）
+    practice-pubkey.service … 起動のたびに ec2-user の公開鍵を置く（練習用の箱にだけ置く。3.3）
     compose.yml          … 練習用の箱と練習用の DB（PostgreSQL 17）を立てる
     test.sh              … 確かめの台本（6 章の場面を順に流す）
 ```
@@ -87,6 +88,9 @@ ansible/
   - `privileged` は、箱の中の root が Docker Desktop の中の仮想機械を広く触れる強い権限。それでも使う理由：代わりの `cgroup: host`＋`/sys/fs/cgroup` の書きこみは、RaiseChat などほかの箱と同じ cgroup の木を書きかえうるので、そちらのほうが困る。箱は手元の練習だけ・入口は 172.31.240.1 だけ・中で動かすのは自分の手順書だけなので、権限の強さは外から使われない。
 - user_data と同じものを入れる：Java 21（Amazon Corretto）・Nginx 1.30（nginx.org の配り場）。ほかに sshd・sudo・rsync・python3。
 - 利用者 `ec2-user`（パスワードなしで sudo できる。本物の EC2 と同じ）。SSH は鍵だけ・root は入れない。
+- 公開鍵は人ごとにちがうので箱の設計図に入れず、立てるときに環境変数 `PRACTICE_PUBKEY` で渡す。systemd は箱の環境変数をサービスに渡さないので、`practice-pubkey.service` が最初のプログラム（`/proc/1/environ`）から読んで置く。
+- `systemd-networkd-wait-online` は止めておく（mask）。箱の通信は Docker が用意するので、この係が 2 分待ち続け、Nginx とアプリ（`network-online.target` のあと）の起動が遅れるため。本物の EC2 では止めない（手順書では触らない）。
+- 練習用の鍵は WSL の `~/.ssh/id_practice`（合いことばなし・練習専用）。
 - SSH の入口は `172.31.240.1:2222` だけに開ける（WSL から見た Windows の住所。家の外からは届かない。場面 N-24）。住所は WSL を起動し直すと変わることがあるので、在庫表には書かず、流すときに渡す。
 - 偽の金庫 `/usr/local/bin/aws`：`secretsmanager get-secret-value` と聞かれたら、練習用の DB の利用者名とパスワードを `{"username":"…","password":"…"}` の形で返す。`/etc/taskmanagement-practice-fake-aws-fail` があると失敗を返す（T-85・T-87）。
 - 偽の cloud-init `/usr/local/bin/cloud-init`：`status --wait` と聞かれたら、`/etc/taskmanagement-practice-userdata-running` がある間は待ち、なくなったら `status: done` を返す（T-30）。

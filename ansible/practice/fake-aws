@@ -1,0 +1,21 @@
+#!/bin/bash
+# 偽の金庫（練習用の箱にだけ置く。設計書 3.3）
+#   本物の EC2 では AWS CLI が Secrets Manager から RDS の合いカギを受け取る。
+#   練習用の箱には AWS の許可証がないので、start.sh が呼ぶ形（get-secret-value）にだけ、練習用の DB の値を返す。
+#   /etc/taskmanagement-practice-fake-aws-fail があると失敗を返す（アプリが起きない場面。T-85・T-87）
+set -euo pipefail
+
+FAIL_MARK=/etc/taskmanagement-practice-fake-aws-fail
+
+if [ "${1:-}" = "secretsmanager" ] && [ "${2:-}" = "get-secret-value" ]; then
+  if [ -e "$FAIL_MARK" ]; then
+    echo "偽の金庫：失敗の印（$FAIL_MARK）があるので、わざと失敗します" >&2
+    exit 254
+  fi
+  # 練習用の DB（compose.yml の practice-db）の利用者とパスワード。練習用の偽物で、本物ではない
+  echo '{"username":"taskuser","password":"practice-only-pass"}'
+  exit 0
+fi
+
+echo "偽の金庫：この箱では secretsmanager get-secret-value だけに答えます（来た引数：$*）" >&2
+exit 2
