@@ -2,8 +2,6 @@
 #   流すときは入口の台本から：ansible/deploy.sh practice|ec2 [--key 鍵] [ほかの引数]
 #   段の番号は設計書 4 章の表の「順」と同じ
 #
-# いま作ってあるのは 0〜8 段と、13 段のうち「札を外す」だけ。9〜12 段と仕上げ済みの印はこのあと足す
-#
 # 再起動の決め方（設計書 4 章・場面 N-1）：handler（最後にまとめて動く係）は使わない。
 #   handler は play の終わりに回されるので、12 段の「起きるのを待つ」が再起動より先に走ってしまう。
 #   そこで 6〜8 段の結果（changed）を覚えておき、11 段で「再起動するか」をはっきり決めて、12 段より前に済ませる
@@ -485,13 +483,309 @@
                  or (env_copy is changed) or (unit_copy is changed) }}
 
     # ======================================================================
-    # 13 段：仕上げ（いまは札を外すだけ。仕上げ済みの印は 9〜12 段といっしょに足す）
+    # 9 段：画面のファイル（dist の中身と、/usr/share/nginx/html の中身をそろえる。設計書 3.9：root:root 755・644）
+    #   rsync は使わない（本物の EC2 に入っていない）。Ansible に最初からある部品だけで、次の順にそろえる
+    #     ① 手元と相手の中身の一覧を取る → ② 相手にだけある古いもの（と、種類のちがうもの・リンク）を消す
+    #     → ③ フォルダーを 755 にそろえる → ④ ファイルを 644 で置く（中身が同じなら置かない）
+    #   途中で止まっても、次の回に同じ順でそろう（T-63）。Nginx はファイルを毎回読むので、読み直しは要らない
     # ======================================================================
-    - name: 13 札を外す
-      ansible.builtin.shell: |
-        if grep -qxF 'id={{ run_id }}' {{ lock_path }} 2>/dev/null; then
-          rm -f {{ lock_path }}
-        fi
-      changed_when: false
-      when: not ansible_check_mode
+    - name: 9 段 画面のファイル
+      tags: [deploy]
+      vars:
+        html_dir: /usr/share/nginx/html
+      block:
+        - name: 9 手元の dist のファイルを見る
+          ansible.builtin.find:
+            paths: "{{ dist_dir }}"
+            recurse: true
+            hidden: true
+            file_type: file
+          delegate_to: localhost
+          become: false
+          register: dist_files
+
+        - name: 9 手元の dist のフォルダーを見る
+          ansible.builtin.find:
+            paths: "{{ dist_dir }}"
+            recurse: true
+            hidden: true
+            file_type: directory
+          delegate_to: localhost
+          become: false
+          register: dist_dirs
+
+        - name: 9 相手の html の中身を見る
+          ansible.builtin.find:
+            paths: "{{ html_dir }}"
+            recurse: true
+            hidden: true
+            file_type: any
+          register: html_now
+
+        # 消すもの：
+        #   ・フォルダーなのに、dist に同じ名前のフォルダーがない
+        #   ・ファイルなのに、dist に同じ名前のファイルがない（同じ名前でもフォルダーとファイルが逆なら消して置き直す）
+        #   ・リンク（dist はリンクを作らない。リンクの先に書きこむと、html の外を書きかえてしまうため）
+        - name: 9 相手にだけある古いものを消す
+          vars:
+            local_files: "{{ dist_files.files | map(attribute='path') | map('relpath', dist_dir) | list }}"
+            local_dirs: "{{ dist_dirs.files | map(attribute='path') | map('relpath', dist_dir) | list }}"
+            rel: "{{ item.path | relpath(html_dir) }}"
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ html_now.files | sort(attribute='path') }}"
+          loop_control:
+            label: "{{ item.path }}"
+          when: >-
+            item.islnk or
+            (item.isdir and rel not in local_dirs) or
+            (not item.isdir and rel not in local_files)
+
+        - name: 9 フォルダーを 755 にそろえる
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          loop: "{{ [html_dir] + (dist_dirs.files | map(attribute='path') | map('relpath', dist_dir) | map('regex_replace', '^', html_dir ~ '/') | sort) }}"
+
+        # 末尾の「/」は「dist というフォルダーごと」ではなく「dist の中身を」置く、の印
+        - name: 9 ファイルを 644 で置く
+          ansible.builtin.copy:
+            src: "{{ dist_dir }}/"
+            dest: "{{ html_dir }}/"
+            owner: root
+            group: root
+            mode: "0644"
+            directory_mode: "0755"
+
+    # ======================================================================
+    # 10 段：Nginx の設定（ひな形の ${BACKEND_ORIGIN} を http://127.0.0.1:8080 にして置く。設計書 3.9：root:root 644）
+    #   置く前の中身を控え、nginx -t（文法の確かめ）が通らなければ、控えに戻して止まる（T-80）。
+    #   控えから戻すので、動いている Nginx は前の設定のまま返事を続ける（reload していないため）
+    #   nginx -t は毎回（前の回が置いたあと止まった場合も、ここで見つける）
+    # ======================================================================
+    - name: 10 段 Nginx の設定
+      tags: [deploy]
+      vars:
+        nginx_conf_dest: /etc/nginx/conf.d/default.conf
+        nginx_conf_prev: /var/lib/taskmanagement-deploy/default.conf.prev
+        # 手元のひな形を読み、Windows の改行（CR）が入っていても消してから、空欄を埋める
+        nginx_conf_text: >-
+          {{ lookup('ansible.builtin.file', nginx_template_path)
+             | regex_replace('\r', '')
+             | replace('${BACKEND_ORIGIN}', 'http://127.0.0.1:8080') }}
+      block:
+        # 控えと仕上げ済みの印の置き場（設計書 3.9：root:root 755）
+        - name: 10 控えの置き場 /var/lib/taskmanagement-deploy
+          ansible.builtin.file:
+            path: "{{ done_path | dirname }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: 10 今の設定があるかを見る
+          ansible.builtin.stat:
+            path: "{{ nginx_conf_dest }}"
+          register: nginx_conf_before
+
+        # 控えは「工事の記録」なので changed にしない（毎回取り直す）
+        - name: 10 今の設定を控える
+          ansible.builtin.copy:
+            src: "{{ nginx_conf_dest }}"
+            dest: "{{ nginx_conf_prev }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          changed_when: false
+          when: nginx_conf_before.stat.exists and not ansible_check_mode
+
+        - name: 10 新しい設定を置く
+          ansible.builtin.copy:
+            content: "{{ nginx_conf_text }}\n"
+            dest: "{{ nginx_conf_dest }}"
+            owner: root
+            group: root
+            mode: "0644"
+          register: nginx_conf
+
+        # 下見では動かさない（置いていない設定を確かめても意味がないため。文法まちがいは下見では見えない＝T-100）
+        - name: 10 nginx -t で文法を確かめる（毎回）
+          ansible.builtin.command: nginx -t
+          changed_when: false
+          failed_when: false
+          register: nginx_test
+          when: not ansible_check_mode
+
+        - name: 10 だめなら控えに戻す
+          ansible.builtin.copy:
+            src: "{{ nginx_conf_prev }}"
+            dest: "{{ nginx_conf_dest }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          when:
+            - not ansible_check_mode
+            - nginx_test.rc != 0
+            - nginx_conf_before.stat.exists
+
+        # 前の設定がなかった（だれかが消していた）ときは、置いたものを消して、前と同じ「ない」に戻す
+        - name: 10 だめで、前の設定がなかったなら、置いたものを消す
+          ansible.builtin.file:
+            path: "{{ nginx_conf_dest }}"
+            state: absent
+          when:
+            - not ansible_check_mode
+            - nginx_test.rc != 0
+            - not nginx_conf_before.stat.exists
+
+        # ここで止まったときは、もう相手を変えたあとなので札は外さない（設計書 4 章の箇条書き）
+        - name: 10 だめなら止まる
+          ansible.builtin.fail:
+            msg: >-
+              Nginx の設定（{{ src_nginx_template }} から作ったもの）に誤りがあります。前の設定に戻しました
+              （動いている Nginx は前の設定のままです）。nginx -t の答え：{{ nginx_test.stderr }}
+          when: not ansible_check_mode and nginx_test.rc != 0
+
+    # ======================================================================
+    # 11 段：再起動・reload（12 段の「起きるのを待つ」より前に済ませる。場面 N-1）
+    #   アプリ：6〜8 段で何か変わった・4 段で「必ず」・--tags restart のどれか → 再起動。それ以外は「動いている」にそろえるだけ（T-84）
+    #   Nginx ：10 段で変わった・4 段で「必ず」 → reload。それ以外は「動いている」にそろえるだけ。--tags restart では reload しない（T-104）
+    #   止まっているものに再起動・reload を言うと、systemd の係（Ansible の部品）は起こしてくれる
+    # ======================================================================
+    - name: 11 段 再起動・reload
       tags: [deploy, restart]
+      block:
+        # --tags restart では 4 段が動かないので、ここで印を消す（工事中にする）。
+        # 消さないと、再起動のあと起きずに止まったときも印が残り、次の回が「必ず再起動」にならない（4 段と同じ理由で changed にしない）
+        - name: 11 印を消す（restart のとき）
+          ansible.builtin.file:
+            path: "{{ done_path }}"
+            state: absent
+          changed_when: false
+          when: restart_only | bool and not ansible_check_mode
+
+        # 下見で unit がまだない相手（できたて）だと、「そのサービスはない」で失敗するので飛ばす（流すと置かれる）
+        - name: 11 アプリを再起動する・動かしておく
+          ansible.builtin.systemd_service:
+            name: taskmanagement
+            state: "{{ 'restarted' if (restart_only | bool or app_restart_needed | default(false) | bool) else 'started' }}"
+          when: not (ansible_check_mode and not (unit_before.stat.exists | default(true)))
+
+        # --tags restart は「アプリの再起動だけ」の手順なので、Nginx には手を付けない
+        # （Nginx が止まっていれば 12 段で止まり、Nginx の状態を出す＝設計書 6.2 の S8・T-89）
+        - name: 11 Nginx を reload する・動かしておく
+          ansible.builtin.systemd_service:
+            name: nginx
+            state: "{{ 'reloaded' if ((nginx_conf | default({})) is changed or force_restart | default(false) | bool) else 'started' }}"
+          when: not restart_only | bool
+
+    # ======================================================================
+    # 12 段：起きるのを待つ（毎回。聞くだけなので changed にしない。下見では動かさない）
+    #   ① Nginx 経由で /api/health が UP を返すまで、最大 health_wait_seconds 秒（ちょうどで止まる＝T-87）
+    #   ② アプリの起動時刻が、jar・start.sh・app.env・unit の更新時刻と同じか新しいか（古いアプリのままの「成功」を防ぐ。場面 N-2）
+    #      同じ 1 秒の中で置いて起こした場合も見分けられるよう、マイクロ秒（100 万分の 1 秒）で比べる
+    #   答えの終わりの数字：0＝よい／10＝UP にならない／11＝古いアプリのまま
+    # ======================================================================
+    - name: 12 段 起きるのを待つ
+      tags: [deploy, restart]
+      when: not ansible_check_mode
+      block:
+        - name: 12 health が UP になるのを待ち、起動時刻を確かめる
+          ansible.builtin.shell: |
+            set -u
+            deadline=$(( $(date +%s) + {{ health_wait_seconds | int }} ))
+            while :; do
+              left=$(( deadline - $(date +%s) ))
+              if [ "$left" -le 0 ]; then
+                echo "{{ health_wait_seconds | int }} 秒たっても /api/health が UP になりません"
+                exit 10
+              fi
+              # 1 回の問い合わせも、残りの時間で打ち切る（上限を越えて待たない）
+              body=$(curl -fsS --max-time "$left" http://127.0.0.1/api/health 2>/dev/null) || body=""
+              case "$body" in *'"status":"UP"'*) break ;; esac
+              sleep 1
+            done
+            started=$(systemctl show taskmanagement -p ExecMainStartTimestamp --timestamp=us+utc --value)
+            if [ -z "$started" ]; then
+              echo "アプリの起動時刻が読めません（動いていません）"
+              exit 11
+            fi
+            started_us=$(date -d "$started" +%s%6N)
+            for f in {{ app_dir }}/app.jar {{ app_dir }}/start.sh {{ env_dir }}/app.env {{ unit_dest }}; do
+              m=$(stat -c %.6Y "$f")
+              if [ "$started_us" -lt "${m/./}" ]; then
+                echo "アプリが古いまま動いています（起動 $started より $f の更新があとです）"
+                exit 11
+              fi
+            done
+            echo "UP（起動 $started）"
+          args:
+            executable: /bin/bash
+          changed_when: false
+          failed_when: false
+          register: health
+
+        - name: 12 だめなら記録を読む
+          ansible.builtin.command: journalctl -u taskmanagement -n 100 --no-pager
+          changed_when: false
+          failed_when: false
+          register: app_journal
+          when: health.rc != 0
+
+        - name: 12 だめなら記録を出す
+          ansible.builtin.debug:
+            var: app_journal.stdout_lines
+          when: health.rc != 0
+
+        # health は Nginx 経由で聞くので、Nginx が止まっていても UP にならない。どちらが原因かを見分けられるよう、Nginx の状態も出す
+        - name: 12 だめなら Nginx の状態を読む
+          ansible.builtin.command: systemctl status nginx --no-pager --lines 20
+          changed_when: false
+          failed_when: false
+          register: nginx_status
+          when: health.rc != 0
+
+        - name: 12 だめなら Nginx の状態を出す
+          ansible.builtin.debug:
+            var: nginx_status.stdout_lines
+          when: health.rc != 0
+
+        # ここで止まったときも札は外さない（もう相手を変えたあと。設計書 4 章の箇条書き）
+        - name: 12 だめなら止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ health.stdout | trim }}。上の記録（journalctl -u taskmanagement -n 100）と Nginx の状態（systemctl status nginx）を見てください。
+              札と、仕上げ済みの印がないままなので、直したあと札を消して流すと、必ず再起動します
+          when: health.rc != 0
+
+    # ======================================================================
+    # 13 段：仕上げ（仕上げ済みの印を書き、札を外す。下見では動かさない）
+    #   印を書くのは「工事の記録」なので changed にしない（2 回目を changed=0 にするため。4 段と同じ）
+    # ======================================================================
+    - name: 13 段 仕上げ
+      tags: [deploy, restart]
+      when: not ansible_check_mode
+      block:
+        - name: 13 仕上げ済みの印を書く
+          ansible.builtin.copy:
+            content: |
+              id={{ run_id }}
+              who={{ run_who }}
+            dest: "{{ done_path }}"
+            owner: root
+            group: root
+            mode: "0644"
+          changed_when: false
+
+        - name: 13 札を外す
+          ansible.builtin.shell: |
+            if grep -qxF 'id={{ run_id }}' {{ lock_path }} 2>/dev/null; then
+              rm -f {{ lock_path }}
+            fi
+          changed_when: false

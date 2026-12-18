@@ -5,8 +5,9 @@
 FROM amazonlinux:2023
 
 # systemd（アプリと Nginx を動かし続ける係）・sshd（Ansible の入口）・sudo（ec2-user が root になる）・
-# python3（Ansible が相手で動かす）・rsync（画面のファイルをそろえる）と、本物の EC2 に最初からある道具
-RUN dnf -y install systemd openssh-server sudo python3 rsync shadow-utils \
+# python3（Ansible が相手で動かす）と、本物の EC2 に最初からある道具
+#   rsync は入れない（本物の user_data も入れない。箱にだけあると「練習では通るのに本物で失敗する」ため）
+RUN dnf -y install systemd openssh-server sudo python3 shadow-utils \
       procps-ng util-linux findutils tar gzip unzip which \
  && dnf clean all
 
@@ -50,6 +51,11 @@ RUN chmod 755 /usr/local/bin/aws /usr/local/bin/cloud-init \
 # 箱の通信は Docker が用意するので、systemd-networkd は箱の線を知らない。
 # 「通信がつながるまで待つ」係がいつまでも待ち（2 分）、Nginx やアプリ（network-online.target のあと）の起動が遅れるので、この係だけ止める
 RUN systemctl mask systemd-networkd-wait-online.service
+
+# 箱には画面がないので、画面の前で「ログイン：」と聞く係（getty）も止める。
+# privileged の箱では /dev/tty1 が Docker Desktop の仮想機械の画面なので、動かすと起き直しをくり返して失敗し（degraded）、
+# ほかの環境の画面にも触れてしまうため。本物の EC2 では止めない（手順書では触らない）
+RUN systemctl mask getty@tty1.service
 
 # systemd を最初のプログラムとして動かす。止めるときの合図も systemd の決まりに合わせる
 STOPSIGNAL SIGRTMIN+3

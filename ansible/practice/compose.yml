@@ -1,10 +1,13 @@
 # 練習用の箱と練習用の DB（設計書 3.3）
 #
 # 立てる（Windows の Git Bash から。リポジトリの一番上で）：
-#   PRACTICE_PUBKEY="$(wsl -d Ubuntu -- cat /home/<WSL の名前>/.ssh/id_practice.pub)" \
+#   MSYS_NO_PATHCONV=1 PRACTICE_PUBKEY="$(wsl -d Ubuntu -- cat /home/<WSL の名前>/.ssh/id_practice.pub | tr -d '\r')" \
 #     docker compose -f ansible/practice/compose.yml up -d --build
-# 止めて片づける：
-#   docker compose -f ansible/practice/compose.yml down
+#   ※ MSYS_NO_PATHCONV=1：Git Bash が /home/… を Windows のパスに書きかえるのを止める
+#   ※ tr -d '\r'：wsl から受け取った行の終わりの CR を消す（残ると鍵が合わない）
+# 止めて片づける（このファイルを読まずに、組の名前で止める。どのフォルダーからでもよい）：
+#   docker compose -p taskmanagement-practice down
+#   ※ -f でこのファイルを指すと、止めるだけでも PRACTICE_PUBKEY がないと止まるため
 #
 # ・名前（name: taskmanagement-practice）を分けてあるので、RaiseChat やアプリの開発用の DB には触らない
 # ・SSH の入口は 172.31.240.1:2222 だけ（WSL から見た Windows の住所。家の外からは届かない。場面 N-24）

@@ -1717,6 +1717,29 @@ t_105() {
   check "/api/health が UP" wait_health 60
 }
 
+# T-106 S3 に --tags restart で流して、アプリが起きずに止まると、印が消え、札が残る。
+#       直して札を消し、ふつうに流すと、必ず再起動して印を書く（12-19 に練習用の箱で見つけた穴）
+t_106() {
+  to_s3 || return
+  dirty
+  local s0
+  rsh "touch $FAKE_FAIL" >/dev/null
+  run_pb --tags restart -e health_wait_seconds=20
+  check "restart：終わりの数字が 0 以外（12 段で止まる）" test "$PB_RC" != 0
+  check "restart：仕上げ済みの印が消えている" rsh "[ ! -e $DONE ]"
+  check "restart：札が残る" rsh "[ -s $LOCK ]"
+  rsh "rm -f $FAKE_FAIL" >/dev/null
+  clear_lock
+  # アプリが自分で起き直す（Restart=on-failure）のを待ってから流す＝変更が何もない回でも、再起動が要ることを確かめる
+  wait_health 60
+  s0=$(app_start)
+  run_pb
+  eq "ふつうに流す：終わりの数字" 0 "$PB_RC"
+  check "必ず再起動した（起動時刻が変わった）" test "$(app_start)" != "$s0"
+  check "仕上げ済みの印が書かれた" rsh "[ -e $DONE ]"
+  check "札が外れている" lock_absent
+}
+
 # ============================================================================
 # 流す係
 # ============================================================================
