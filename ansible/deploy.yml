@@ -2,7 +2,11 @@
 #   流すときは入口の台本から：ansible/deploy.sh practice|ec2 [--key 鍵] [ほかの引数]
 #   段の番号は設計書 4 章の表の「順」と同じ
 #
-# いま作ってあるのは 0〜3 段（確かめて止まる段）と、13 段のうち「札を外す」だけ。4〜12 段はこのあと足す
+# いま作ってあるのは 0〜8 段と、13 段のうち「札を外す」だけ。9〜12 段と仕上げ済みの印はこのあと足す
+#
+# 再起動の決め方（設計書 4 章・場面 N-1）：handler（最後にまとめて動く係）は使わない。
+#   handler は play の終わりに回されるので、12 段の「起きるのを待つ」が再起動より先に走ってしまう。
+#   そこで 6〜8 段の結果（changed）を覚えておき、11 段で「再起動するか」をはっきり決めて、12 段より前に済ませる
 - name: EC2 に taskmanagement を置く
   hosts: all
   gather_facts: false
@@ -27,6 +31,14 @@
     # 材料のパスを、相対・絶対のどちらでも使える形にそろえる
     jar_dir: "{{ src_jar_dir if src_jar_dir.startswith('/') else repo_root ~ '/' ~ src_jar_dir }}"
     dist_dir: "{{ src_dist_dir if src_dist_dir.startswith('/') else repo_root ~ '/' ~ src_dist_dir }}"
+    start_sh_path: "{{ src_start_sh if src_start_sh.startswith('/') else repo_root ~ '/' ~ src_start_sh }}"
+    unit_path: "{{ src_unit if src_unit.startswith('/') else repo_root ~ '/' ~ src_unit }}"
+    nginx_template_path: "{{ src_nginx_template if src_nginx_template.startswith('/') else repo_root ~ '/' ~ src_nginx_template }}"
+    # アプリの置き場所（設計書 3.9 の表）
+    app_user: taskmanagement
+    app_dir: /opt/taskmanagement
+    env_dir: /etc/taskmanagement
+    unit_dest: /etc/systemd/system/taskmanagement.service
     # 「--tags restart」だけで流しているか（タグなしで流すと ansible_run_tags は ['all']）
     restart_only: "{{ 'restart' in ansible_run_tags and 'all' not in ansible_run_tags }}"
 
@@ -310,7 +322,170 @@
             msg: "{{ ansible_failed_result.msg | default('確かめの途中で失敗しました') }}"
 
     # ======================================================================
-    # 13 段：仕上げ（いまは札を外すだけ。仕上げ済みの印は 4〜12 段といっしょに足す）
+    # 4 段：工事中の印（設計書 4 章）
+    #   前の回の「仕上げ済みの印」がなければ、前の回は途中で止まった。抜けた再起動・reload があるかもしれないので、
+    #   この回は変更がなくても必ず再起動・reload する。そのあと印を消す（13 段でまた書く）
+    #   印を消す・書くのは「工事の記録」で、相手の形を変えたわけではないので changed にしない（2 回目を changed=0 にするため）
+    # ======================================================================
+    - name: 4 段 工事中の印
+      tags: [deploy]
+      block:
+        - name: 4 前の回の仕上げ済みの印を見る
+          ansible.builtin.stat:
+            path: "{{ done_path }}"
+          register: done_before
+
+        - name: 4 印がなければ、この回は必ず再起動・reload すると覚える
+          ansible.builtin.set_fact:
+            force_restart: "{{ not done_before.stat.exists }}"
+
+        # 下見（--check）では消さない（決めたこと 13：下見は相手を変えない）
+        - name: 4 印を消す（工事中）
+          ansible.builtin.file:
+            path: "{{ done_path }}"
+            state: absent
+          changed_when: false
+          when: done_before.stat.exists and not ansible_check_mode
+
+    # ======================================================================
+    # 5 段：アプリ専用の利用者（ログインできない・ホームを作らない。今の install.sh と同じ形）
+    # ======================================================================
+    - name: 5 段 アプリ専用の利用者
+      tags: [deploy]
+      block:
+        # 先にグループを作る（利用者を作るときに、OS の決まりで自動にできるのに任せない。どの相手でも同じ形にする）
+        - name: 5 グループ taskmanagement
+          ansible.builtin.group:
+            name: "{{ app_user }}"
+            system: true
+          register: app_group
+
+        # 下見（--check）で、まだグループがない相手（できたて）だと、グループを使う利用者・7 段の持ち主の確かめができない
+        # （下見ではグループを本当には作らないので、「そのグループはない」で失敗する）。
+        # 「予定を出せない」だけで相手の誤りではないので、そのことを出して、グループを使う所を飛ばす
+        - name: 5 下見で、まだグループがない相手のときの知らせ
+          ansible.builtin.debug:
+            msg: "下見：グループ {{ app_user }} がまだないので、利用者と 7 段（値のファイル）の予定は出せません（流すと作られます）"
+          when: ansible_check_mode and app_group is changed
+
+        # 手でシェルを変えられていても nologin に戻す（T-70）
+        - name: 5 利用者 taskmanagement
+          ansible.builtin.user:
+            name: "{{ app_user }}"
+            group: "{{ app_user }}"
+            system: true
+            create_home: false
+            shell: /sbin/nologin
+          when: not (ansible_check_mode and app_group is changed)
+
+    # ======================================================================
+    # 6 段：アプリの置き場所（jar と起動の台本。設計書 3.9：root:root）
+    #   copy は相手の一時ファイルに送ってから入れかえるので、送っている途中で止まっても、壊れた app.jar は残らない（T-72）
+    # ======================================================================
+    - name: 6 段 アプリの置き場所
+      tags: [deploy]
+      block:
+        - name: 6 置き場所 /opt/taskmanagement
+          ansible.builtin.file:
+            path: "{{ app_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: 6 jar を置く（app.jar）
+          ansible.builtin.copy:
+            src: "{{ jar_found.files[0].path }}"
+            dest: "{{ app_dir }}/app.jar"
+            owner: root
+            group: root
+            mode: "0644"
+          register: jar_copy
+
+        - name: 6 起動の台本を置く（start.sh）
+          ansible.builtin.copy:
+            src: "{{ start_sh_path }}"
+            dest: "{{ app_dir }}/start.sh"
+            owner: root
+            group: root
+            mode: "0755"
+          register: start_sh_copy
+
+    # ======================================================================
+    # 7 段：値のファイル（DB の住所と金庫の場所。パスワードそのものではない。設計書 3.9：root:taskmanagement）
+    #   中身を記録に出さない（場面 N-9・T-57）：no_log で、-v でも --diff でも中身・差分を出さない
+    # ======================================================================
+    - name: 7 段 値のファイル
+      tags: [deploy]
+      when: not (ansible_check_mode and app_group is changed)
+      block:
+        - name: 7 置き場所 /etc/taskmanagement
+          ansible.builtin.file:
+            path: "{{ env_dir }}"
+            state: directory
+            owner: root
+            group: "{{ app_user }}"
+            mode: "0750"
+
+        - name: 7 app.env を置く（中身は記録に出さない）
+          ansible.builtin.copy:
+            content: |
+              DB_HOST={{ db_host }}
+              DB_SECRET_ARN={{ db_secret_arn }}
+            dest: "{{ env_dir }}/app.env"
+            owner: root
+            group: "{{ app_user }}"
+            mode: "0640"
+          diff: false
+          no_log: true
+          register: env_copy
+
+    # ======================================================================
+    # 8 段：systemd の設定（設計書 3.9：root:root 644）
+    #   daemon-reload と enable は毎回（場面 N-3：unit を書いたあと止まった回があっても、次の回で必ず読み直す）
+    # ======================================================================
+    - name: 8 段 systemd の設定
+      tags: [deploy]
+      block:
+        - name: 8 unit がもうあるかを見る（下見の判断に使う）
+          ansible.builtin.stat:
+            path: "{{ unit_dest }}"
+          register: unit_before
+
+        - name: 8 unit を置く
+          ansible.builtin.copy:
+            src: "{{ unit_path }}"
+            dest: "{{ unit_dest }}"
+            owner: root
+            group: root
+            mode: "0644"
+          register: unit_copy
+
+        # 読み直しは「相手の形」を変えないので changed にしない（毎回動かしても 2 回目は changed=0）
+        - name: 8 systemd に unit を読み直させる（毎回）
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          changed_when: false
+          when: not ansible_check_mode
+
+        # 手で disable にされていても戻す（T-77）。起こすのは 11 段。
+        # 下見で unit がまだない相手（できたて）だと、systemd が「そのサービスはない」で失敗するので飛ばす（流すと置かれる）
+        - name: 8 起動のときに自動で動くようにする
+          ansible.builtin.systemd_service:
+            name: taskmanagement
+            enabled: true
+          when: not (ansible_check_mode and not unit_before.stat.exists)
+
+        # 11 段で使う：アプリを再起動するか（6〜8 段で何か変わった、または 4 段で「必ず」になった）
+        - name: 8 アプリを再起動するかを決めておく
+          ansible.builtin.set_fact:
+            app_restart_needed: >-
+              {{ (force_restart | bool)
+                 or (jar_copy is changed) or (start_sh_copy is changed)
+                 or (env_copy is changed) or (unit_copy is changed) }}
+
+    # ======================================================================
+    # 13 段：仕上げ（いまは札を外すだけ。仕上げ済みの印は 9〜12 段といっしょに足す）
     # ======================================================================
     - name: 13 札を外す
       ansible.builtin.shell: |
