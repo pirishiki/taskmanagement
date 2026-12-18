@@ -102,6 +102,7 @@ ansible/
 ### 3.4 本物の EC2
 
 - WSL の `~/.ssh/config` に、Windows と同じ `Host i-*` の設定を書く（`ProxyCommand aws ssm start-session … --profile dothething --region ap-southeast-2`）。WSL に AWS CLI と session-manager-plugin を入れる。
+- この PC の WSL の `~/.aws` は、Windows の `.aws` を指すリンク（ログインの控えも共用なので、Windows で `aws login` すれば WSL もログイン済みになる）。ただし設定の `ca_bundle` は Windows の書き方（`C:\…`）なので、WSL の aws は「SSL validation failed … No such file or directory」で止まる。設定は Windows と共用で書きかえられないので、WSL では環境変数 `AWS_CA_BUNDLE=/mnt/c/Users/pirishik/.aws/ca-bundle-with-avast.pem` で同じ束を指す（環境変数が設定より勝つ。`~/.bashrc` に書いた。12-19 に見つけた）。0 段目の資格の確かめが失敗したときは、aws のエラーの文も出す（資格切れと証明書の問題を見分けるため）。
 - 鍵は WSL の `~/.ssh` に置き、権限を 600 にする（`/mnt/c` に置くと、ssh が「守られていない鍵」として拒む）。鍵にはパスワードがあるので、流す前に `ssh-agent` に載せる。パスワードを変数やファイルに書かない。
 - EC2 は作り直すたびにホスト鍵（サーバーの身分証）が変わる。`HostKeyAlias` をインスタンスの名前（`i-…`）にして、`StrictHostKeyChecking accept-new` にする（名前が毎回ちがうので、前の EC2 の身分証と食いちがわない）。
 - 値（`db_endpoint`・`db_master_secret_arn`・`ec2_instance_id`）は `terraform output` で見て、`inventory/ec2.yml` に書く（Git に入れない。`!` が入るので必ず引用符で囲む）。
@@ -394,7 +395,18 @@ test.sh は、手順書を入口の台本 `ansible/deploy.sh practice …`（3.7
 | T-105 | S9（箱を再起動した直後）に `--tags restart` で流すと、再起動して起動時刻が新しくなる |
 | T-106 | S3 に `--tags restart` で流して、アプリが起きずに止まる（偽の金庫が失敗）と、仕上げ済みの印が消え、札が残る。直して札を消し、ふつうに流すと、必ず再起動して印を書く |
 
-本物の EC2 では、T-01・T-03・T-83 だけを 1 回ずつ流し、片づける（費用。毎日 destroy の決まり）。
+本物の EC2 では、T-01・T-03・T-83 だけを 1 回ずつ流し、片づける（費用。毎日 destroy の決まり）。本物でしか確かめられない T-33 も、swap を一時的に外せば EC2 を壊さずに試せるので、同じ回に流す。
+
+**結果（2026-12-19）**：練習用の箱で全 70 本が合格したあと、`terraform apply` で作った EC2（t4g.micro）と RDS に、WSL から入口の台本（`ansible/deploy.sh ec2`）で流した。
+
+| テスト | 結果 |
+| --- | --- |
+| T-01 | 合格。終わりの数字 0・changed=16・165 秒（user_data の終わりを待つ時間をふくむ）。持ち主・権限は 3.9 の表のとおり、html の外れ 0 件、dist と同じ中身、swap 1GB、`/api/health` が UP（本物の RDS につながっている）、札なし・印あり。家の PC から `http://<EC2>/` が 200。`-v` なしの記録に DB の住所・金庫の場所は 0 行 |
+| T-03 | 合格。changed=0、アプリの起動時刻が変わらない |
+| T-83 | 合格。changed=1（再起動だけ）、起動時刻が新しくなり UP、印あり・札なし。そのあとのふつうの回は changed=0。置いたあとの下見も changed=0 |
+| T-33 | 合格。`swapoff -a` で swap を一時的に外して流すと、終わりの数字 0 以外で「swap がありません」と出て止まり、何も変えず（jar・app.env・default.conf・起動時刻・印が同じ）、札も外れた。`swapon -a` で戻したあとの回は changed=0 |
+
+Session Manager の通路・ホスト鍵（accept-new）・合いことばつきの鍵（ssh-agent）は、どれもこの回で通った。
 
 ## 8. ほかに直すもの（同じ PR）
 

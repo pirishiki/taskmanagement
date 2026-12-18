@@ -61,7 +61,9 @@
           ansible.builtin.fail:
             msg: >-
               資格の確かめ（credential_check_cmd：{{ credential_check_cmd }}）が失敗しました。
-              AWS の資格（sts）が切れていないかを見て、取り直してから流してください。何も変えていません
+              AWS の資格（sts）が切れていないかを見て、取り直してから流してください。何も変えていません。
+              （エラーの文：{{ credential_check.stderr | default('') | trim | truncate(300) or 'なし' }}。
+              「SSL validation failed」なら資格ではなく証明書の束の場所。設計書 3.4）
           when: credential_check.rc != 0
 
         - name: 0 target_kind が正しく書かれているか

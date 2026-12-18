@@ -6,6 +6,7 @@
 #   前もって WSL に要るもの（設計書 3.4）：
 #     ・AWS CLI と session-manager-plugin
 #     ・~/.ssh/config に「Host i-*」の通路（ProxyCommand aws ssm start-session … --profile dothething --region ap-southeast-2）
+#     ・~/.aws を Windows と共用していて、証明書の束（ca_bundle）が Windows の書き方なら、AWS_CA_BUNDLE で Linux の書き方を指す
 all:
   hosts:
     ec2:
