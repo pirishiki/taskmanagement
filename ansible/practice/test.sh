@@ -34,7 +34,7 @@
 #     偽の cloud-init（/etc/taskmanagement-practice-userdata-running がある間は待つ）。/run・/run/lock は tmpfs。
 #  7. 練習用の DB は 2 つの住所で同じ DB に届く：PRACTICE_DB_HOST_A（既定 practice-db:5432）と
 #     PRACTICE_DB_HOST_B（既定 practice-db.:5432）。DB の値が変わる場面（T-61・T-74）で使う。
-#  8. 箱の再起動は docker restart $PRACTICE_CONTAINER（既定 practice-app）。
+#  8. 箱の再起動は docker restart $PRACTICE_CONTAINER（既定 practice-app）。WSL で docker が使えなければ docker.exe。
 #  9. 箱の中で tmpfs のマウント・sshd の再起動・コマンドの退避（mv）ができる（systemd を動かす箱なので持つ）。
 # [手順書の動き]
 # 10. 札 /run/lock/taskmanagement-deploy、仕上げ済みの印 /var/lib/taskmanagement-deploy/done（4 章）。
@@ -178,10 +178,13 @@ run_pb() {
   PB_KEY=""
 }
 
-# 後ろで流す（途中で止める・待つ場面用）。BG_PID・BG_LOG に入る。setsid で自分の組にして、まとめて止められるようにする
+# pb_bg 記録の置き場所 [追加の引数…]：後ろで流す（途中で止める・待つ場面用）。BG_PID・BG_LOG に入る。
+#   setsid で自分の組にして、まとめて止められるようにする
+#   1 つ目は記録の置き場所（手順書には渡さない。渡すと ansible-playbook が 2 つ目の手順書として読もうとして、すぐ失敗する）
 pb_bg() {
   PB_N=$((PB_N + 1))
-  BG_LOG=$WORK/pb-$PB_N.log
+  BG_LOG=$1
+  shift
   pb_base
   (
     cd "$REPO" || exit 99
@@ -388,8 +391,14 @@ build_s2() {
 
 # 箱（コンテナ）の再起動と、つながるまで待つ
 restart_box() {
-  command -v docker >/dev/null 2>&1 || { fail "docker が使えない（箱の再起動ができない）"; return 1; }
-  docker restart "$CONTAINER" >/dev/null 2>&1 || { fail "docker restart $CONTAINER に失敗"; return 1; }
+  # WSL に Docker Desktop の連携がないと、docker は「この WSL では使えない」と答えるだけの代わりの物になる。
+  # そのときは Windows の docker.exe を使う（PATH に Docker Desktop のフォルダーが入っている）
+  local d dk=""
+  for d in docker docker.exe; do
+    if command -v "$d" >/dev/null 2>&1 && "$d" version >/dev/null 2>&1; then dk=$d; break; fi
+  done
+  [ -n "$dk" ] || { fail "docker も docker.exe も使えない（箱の再起動ができない）"; return 1; }
+  "$dk" restart "$CONTAINER" >/dev/null 2>&1 || { fail "$dk restart $CONTAINER に失敗"; return 1; }
   local i=0
   until rssh true </dev/null >/dev/null 2>&1; do
     sleep 3
@@ -1339,7 +1348,9 @@ t_80() {
   after=$(snap_files)
   check "終わりの数字が 0 以外" test "$PB_RC" != 0
   out_has "理由に nginx が出る" 'nginx'
-  eq "default.conf など全ファイルが前のまま" "$before" "$after"
+  # 仕上げ済みの印は比べない：10 段目は 4 段目（印を消す）より後なので、印がないのが正しい（設計書 4 章）
+  eq "default.conf など全ファイルが前のまま（印を除く）" "$(grep -v '^done-' <<<"$before")" "$(grep -v '^done-' <<<"$after")"
+  check "4 段目より後で止まったので仕上げ済みの印がない（次の回は必ず再起動・reload）" rsh "[ ! -e $DONE ]"
   check "前の設定のまま nginx -t が通る" rsh 'nginx -t >/dev/null 2>&1'
   eq "Nginx は前の設定のまま返事をする（/ が 200）" 200 "$(rsh "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/")"
   check "/api/health が UP のまま" health_up
