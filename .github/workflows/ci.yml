@@ -80,4 +80,4 @@ jobs:
         run: docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:0.76.1 config --quiet --exit-code 1 infra
       # デプロイの手順（シェル）の校正係。GitHub のサーバーには ShellCheck が最初から入っている
       - name: ShellCheck
-        run: shellcheck deploy/*.sh
+        run: shellcheck deploy/*.sh ansible/deploy.sh ansible/practice/test.sh ansible/practice/fake-aws ansible/practice/fake-cloud-init
