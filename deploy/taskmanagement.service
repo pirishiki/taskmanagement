@@ -1,5 +1,5 @@
 # アプリ（Spring Boot）を EC2 で動かし続けるための設定（systemd。イシュー #61）
-# install.sh が /etc/systemd/system/ に置く
+# Ansible の手順書 ansible/deploy.yml が /etc/systemd/system/ に置く
 #   状態を見る：sudo systemctl status taskmanagement
 #   記録を見る：sudo journalctl -u taskmanagement -n 100
 #   再起動　　：sudo systemctl restart taskmanagement（RDS の合いカギを受け取り直すときも）

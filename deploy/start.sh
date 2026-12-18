@@ -5,8 +5,9 @@
 #   ・合いカギはファイルに書かない（アプリに渡すだけ）
 #   ・金庫の合いカギは 7 日ごとに作り直される。つながらなくなったら、アプリを再起動すれば受け取り直す
 #     sudo systemctl restart taskmanagement
+#     （手元の WSL からなら ansible/deploy.sh ec2 --tags restart。起きたことまで確かめてくれる）
 #
-# 使う値（/etc/taskmanagement/app.env。install.sh が作る）
+# 使う値（/etc/taskmanagement/app.env。Ansible の手順書 ansible/deploy.yml が作る）
 #   DB_HOST       … RDS の住所と番号（terraform output db_endpoint）
 #   DB_SECRET_ARN … 金庫の場所（terraform output db_master_secret_arn）。パスワードそのものではない
 

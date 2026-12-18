@@ -22,17 +22,17 @@ output "private_subnet_ids" {
 }
 
 output "db_endpoint" {
-  description = "RDS の住所と番号。deploy/install.sh の 1 つ目に渡す（アプリの DB_URL は jdbc:postgresql://<これ>/taskdb）"
+  description = "RDS の住所と番号。ansible/inventory/ec2.yml の db_host に書く（アプリの DB_URL は jdbc:postgresql://<これ>/taskdb）"
   value       = "${aws_db_instance.main.address}:${aws_db_instance.main.port}"
 }
 
 output "db_master_secret_arn" {
-  description = "RDS の合いカギをしまった金庫（Secrets Manager）の場所。パスワードそのものではない。deploy/install.sh の 2 つ目に渡す"
+  description = "RDS の合いカギをしまった金庫（Secrets Manager）の場所。パスワードそのものではない。ansible/inventory/ec2.yml の db_secret_arn に書く"
   value       = aws_db_instance.main.master_user_secret[0].secret_arn
 }
 
 output "ec2_instance_id" {
-  description = "EC2 の名前。Session Manager の通路で入るときに使う（ssh <これ>）"
+  description = "EC2 の名前。Session Manager の通路で入るときに使う（ssh <これ>）。ansible/inventory/ec2.yml の ansible_host に書く"
   value       = aws_instance.app.id
 }
 

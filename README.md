@@ -17,7 +17,7 @@ Javaとspringbootを使えると企業が採用しやすい。データにもあ
 | [backend/DB設計書.md](backend/DB設計書.md) | テーブルの定義、入力チェック、Flyway の記録 | 実装済み |
 | [backend/構成表.md](backend/構成表.md) | ファイルの一覧、API の一覧 | 実装済み |
 | [docs/二重送信の設計書.md](docs/二重送信の設計書.md) | 2 回届いた・同時に届いた通信の扱い（番号札・削除・書き込みの順番）と、確かめる場面の一覧（イシュー #69） | 実装済み |
-| [docs/Ansible の設計書.md](docs/Ansible%20の設計書.md) | EC2 の中の準備（利用者・置き場所・設定・起動）を Ansible で行う決まり（札・仕上げ済みの印・再起動だけの印）と、練習用の箱で確かめる場面の一覧（イシュー #73） | 設計中 |
+| [docs/Ansible の設計書.md](docs/Ansible%20の設計書.md) | EC2 の中の準備（利用者・置き場所・設定・起動）を Ansible で行う決まり（札・仕上げ済みの印・再起動だけの印）と、練習用の箱で確かめる場面の一覧（イシュー #73） | 実装済み（練習用の箱で 70 本合格。本物の EC2 での確かめはまだ） |
 | [docs/同時編集の設計書.md](docs/同時編集の設計書.md) | 2 つの画面で同じカード・列を変えたときの扱い（版の番号で古い画面からの書き込みを止める・ボードの番号）と、確かめる場面の一覧（イシュー #71） | 実装済み |
 
 ### フロントエンド（`frontend/`）
@@ -83,9 +83,10 @@ Javaとspringbootを使えると企業が採用しやすい。データにもあ
 | バージョン管理 | Git | 2.56.0 |
 | コンテナ | Docker（Docker Desktop。DB と、テストの Testcontainers と、本番の形を試す Nginx が使う） | 29.8.0 |
 | リポジトリホスティング | GitHub | - |
-| 自動チェック（CI） | GitHub Actions（`.github/workflows/ci.yml`。PR と master へのプッシュで、フロントの lint・build と、バックエンドの `./gradlew check`（コンパイル・PMD・Checkstyle・テスト）と、AWS の設計図とデプロイの手順の品質チェック（`terraform fmt`・`validate`・TFLint・Trivy・ShellCheck）を動かす） | actions/checkout v7・actions/setup-node v7・actions/setup-java v6・gradle/actions/setup-gradle v6・Docker イメージ hashicorp/terraform 1.17.0・ghcr.io/terraform-linters/tflint v0.64.0（AWS のルール 0.49.0）・aquasec/trivy 0.76.1 |
+| 自動チェック（CI） | GitHub Actions（`.github/workflows/ci.yml`。PR と master へのプッシュで、フロントの lint・build と、バックエンドの `./gradlew check`（コンパイル・PMD・Checkstyle・テスト）と、AWS の設計図とデプロイの手順の品質チェック（`terraform fmt`・`validate`・TFLint・Trivy・ShellCheck・ansible-lint）を動かす） | actions/checkout v7・actions/setup-node v7・actions/setup-java v6・gradle/actions/setup-gradle v6・Docker イメージ hashicorp/terraform 1.17.0・ghcr.io/terraform-linters/tflint v0.64.0（AWS のルール 0.49.0）・aquasec/trivy 0.76.1・ansible-lint 26.1.1 |
 | AWS の操作 | AWS CLI（`aws login --profile dothething` でログインする。リージョンは ap-southeast-2） | 2.37.9 |
 | IaC（設計図で AWS を作る） | Terraform（`infra/`。`main.tf`：provider の設定・`variables.tf`：変数・`vpc.tf`：VPC・`outputs.tf`：作ったあとに見せる値。台帳（state）はこの PC の中に置き、Git に入れない。AWS 用の provider は hashicorp/aws。バージョンは `infra/.terraform.lock.hcl` に固定） | 1.17.0・hashicorp/aws 6.67.0 |
+| EC2 の中の準備 | Ansible（アンシブル。`ansible/`。WSL の Ubuntu から流す。入口は `ansible/deploy.sh practice\|ec2`。練習は手元の Docker の箱 `ansible/practice/`。決まりは [docs/Ansible の設計書.md](docs/Ansible%20の設計書.md)） | ansible-core 2.20.1・ansible-lint 26.1.1 |
 
 ## 起動方法
 

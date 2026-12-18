@@ -1,6 +1,6 @@
 ---
 name: infra-check
-description: taskmanagement の AWS の設計図（infra/）とデプロイの手順（deploy/）の品質チェック（terraform fmt・validate、TFLint、Trivy、ShellCheck）。中身は共通のスキル ~/.claude/skills/infra-check/SKILL.md にあり、ここはそれを指すだけ。「品質チェックをして」「Terraform をチェックして」「tflint」「trivy」「shellcheck」「infra のチェックが落ちた」「PR を出す前に確かめたい」など、infra/ や deploy/ を変えたとき、または CI の infra が失敗したときは、必ずこのスキルを使うこと。
+description: taskmanagement の AWS の設計図（infra/）とデプロイの手順（deploy/・ansible/）の品質チェック（terraform fmt・validate、TFLint、Trivy、ShellCheck、ansible-lint）。中身は共通のスキル ~/.claude/skills/infra-check/SKILL.md にあり、ここはそれを指すだけ。「品質チェックをして」「Terraform をチェックして」「tflint」「trivy」「shellcheck」「ansible-lint」「infra のチェックが落ちた」「PR を出す前に確かめたい」など、infra/ や deploy/ や ansible/ を変えたとき、または CI の infra が失敗したときは、必ずこのスキルを使うこと。
 ---
 
 # AWS の設計図とデプロイの手順の品質チェック（infra-check）

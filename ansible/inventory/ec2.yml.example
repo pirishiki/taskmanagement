@@ -1,0 +1,25 @@
+# 本物の EC2 の在庫表のひな形（設計書 3.2・3.4）
+#   使い方：このファイルを inventory/ec2.yml に写し、<…> を terraform output の値に書きかえる。
+#   ec2.yml は Git に入れない（ansible/.gitignore。住所・DB の住所・金庫の場所が入るため。T-93）
+#   流し方：ansible/deploy.sh ec2 --key ~/.ssh/<EC2 の鍵>（鍵は先に ssh-agent に載せる。設計書 3.7）
+#
+#   前もって WSL に要るもの（設計書 3.4）：
+#     ・AWS CLI と session-manager-plugin
+#     ・~/.ssh/config に「Host i-*」の通路（ProxyCommand aws ssm start-session … --profile dothething --region ap-southeast-2）
+all:
+  hosts:
+    ec2:
+      # terraform output ec2_instance_id（i- で始まる名前。~/.ssh/config の Host i-* の通路を通る）
+      ansible_host: "<ec2_instance_id>"
+      ansible_user: ec2-user
+      ansible_become: true
+      # EC2 は作り直すたびに身分証（ホスト鍵）が変わる。身分証の呼び名をインスタンスの名前にして、
+      # 初めての名前なら覚え、覚えたものと食いちがえば止まる（accept-new。設計書 3.4）
+      ansible_ssh_common_args: "-o HostKeyAlias={{ ansible_host }} -o StrictHostKeyChecking=accept-new"
+      target_kind: ec2
+      # 0 段目の資格の確かめ（手元で動かす。設計書 3.2・3.8）
+      credential_check_cmd: "aws sts get-caller-identity --profile dothething"
+      # terraform output db_endpoint（住所:番号）
+      db_host: "<db_endpoint>"
+      # terraform output db_master_secret_arn（! が入るので必ず引用符で囲む）
+      db_secret_arn: "<db_master_secret_arn>"

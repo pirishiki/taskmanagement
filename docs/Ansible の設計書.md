@@ -164,7 +164,7 @@ ansible/
 | `/var/lib/taskmanagement-deploy`・`done`・`default.conf.prev`（Nginx の設定の控え） | root:root | 755・644・644 |
 | `/run/lock/taskmanagement-deploy`（札） | root:root | 644 |
 
-今の install.sh と同じ形（install.sh が書いていない所は root:root）。
+前の install.sh と同じ形（install.sh が書いていなかった所は root:root）。
 
 ## 4. 手順書の順番
 
