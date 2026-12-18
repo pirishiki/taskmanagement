@@ -83,7 +83,8 @@ ansible/
 
 ### 3.3 練習用の箱
 
-- `amazonlinux:2023` から作る。systemd を最初のプログラムとして動かす（Docker Desktop で動かすため、必要な権限を compose.yml に書く）。
+- `amazonlinux:2023` から作る。systemd を最初のプログラムとして動かす。compose.yml に `privileged: true`・`cgroup: private`・`/run`・`/run/lock`・`/tmp` の tmpfs・`stop_signal: SIGRTMIN+3` を書く（9 章で確かめた。`privileged` がないと、systemd が「cgroup が読み取り専用」で起動できずに箱が終わる）。
+  - `privileged` は、箱の中の root が Docker Desktop の中の仮想機械を広く触れる強い権限。それでも使う理由：代わりの `cgroup: host`＋`/sys/fs/cgroup` の書きこみは、RaiseChat などほかの箱と同じ cgroup の木を書きかえうるので、そちらのほうが困る。箱は手元の練習だけ・入口は 172.31.240.1 だけ・中で動かすのは自分の手順書だけなので、権限の強さは外から使われない。
 - user_data と同じものを入れる：Java 21（Amazon Corretto）・Nginx 1.30（nginx.org の配り場）。ほかに sshd・sudo・rsync・python3。
 - 利用者 `ec2-user`（パスワードなしで sudo できる。本物の EC2 と同じ）。SSH は鍵だけ・root は入れない。
 - SSH の入口は `172.31.240.1:2222` だけに開ける（WSL から見た Windows の住所。家の外からは届かない。場面 N-24）。住所は WSL を起動し直すと変わることがあるので、在庫表には書かず、流すときに渡す。
@@ -106,7 +107,7 @@ ansible/
 
 ### 3.6 Ansible の設定の読ませ方
 
-リポジトリは Windows のフォルダー（WSL から見ると `/mnt/c/...`）にある。WSL から見ると「だれでも書ける場所」なので、Ansible はそこの `ansible.cfg` を**警告を出して読まない**。そこで、流すときに環境変数 `ANSIBLE_CONFIG` で場所をはっきり指す。読まれたかは `ansible --version` の `config file =` で確かめる（**作る最初の段で確かめる。読まれないなら、ここを書き直す**）。`ANSIBLE_CONFIG` は入口の台本（3.7）が必ず指すので、手で打たない。
+リポジトリは Windows のフォルダー（WSL から見ると `/mnt/c/...`）にある。WSL から見ると「だれでも書ける場所」なので、Ansible はそこの `ansible.cfg` を**警告を出して読まない**。そこで、流すときに環境変数 `ANSIBLE_CONFIG` で場所をはっきり指す。読まれたかは `ansible --version` の `config file =` で確かめる（9 章で、指せば読まれることを確かめた）。`ANSIBLE_CONFIG` は入口の台本（3.7）が必ず指すので、手で打たない。
 
 ### 3.7 流すときの入口 `ansible/deploy.sh`
 
@@ -138,7 +139,7 @@ ansible/
 | `disk_check_path` | ディスクの空きを測る場所 | `/opt` | 同上（T-35 で tmpfs を指す） |
 | `java_required_major` | Java の版 | 21 | 同上（T-31） |
 | `nginx_required_version` | Nginx の版（頭がこれで始まればよい） | `1.30` | 同上（T-32） |
-| `python_supported_min` | 相手の Python の下限 | `3.9`（9 章で確かめて決め直す） | 同上（T-34） |
+| `python_supported_min` | 相手の Python の下限 | `3.9`（9 章で動くことを確かめた） | 同上（T-34） |
 
 材料のパスは、リポジトリの一番上からの場所か、絶対パス（`/` で始まる）。試し用の値は「本番の動きを変える印」ではなく、確かめる上限・場所を変えるだけ。
 
@@ -400,9 +401,11 @@ test.sh は、手順書を入口の台本 `ansible/deploy.sh practice …`（3.7
 | `要件定義書.md` No.25 | 置き方の段落を、Ansible の手順に書きかえる |
 | `README.md` | 設計書の一覧にこの設計書を足す。使っている道具に Ansible を足す |
 
-## 9. まだ確かめていないこと（作る最初の段で確かめる）
+## 9. 作る前に確かめたこと（2026-12-18、使い捨ての箱で確かめ、片づけ済み）
 
-- ansible-core 2.20 が、相手の Python 3.9（Amazon Linux 2023）に対応しているか（だめなら相手に新しい Python を入れる）
-- `ANSIBLE_CONFIG` で指せば、Windows のフォルダーの `ansible.cfg` が読まれるか
-- Docker Desktop の上で、systemd の守りの設定（`ProtectSystem`・`PrivateTmp`・`StateDirectory`）が効くか（効かないなら、どれが練習で確かめられないかを書く）
-- Avast が WSL からの通信（SSM など）を邪魔しないか
+| 確かめたこと | 結果 | 設計書への影響 |
+| --- | --- | --- |
+| ansible-core 2.20.1 が、相手の Python 3.9（Amazon Linux 2023 の 3.9.25）で動くか | **動く**。ping・setup・file・systemd・dnf が通り、古い版の注意も出ない。Python は `/usr/bin/python3.9` が自動で選ばれる | `python_supported_min` は 3.9 のまま |
+| `ANSIBLE_CONFIG` で指せば、Windows のフォルダーの `ansible.cfg` が読まれるか | **読まれる**（`config file =` にその場所が出て、書いた値が効く）。指さないと「だれでも書ける場所」の警告が出て `config file = None` | 3.6・3.7 のとおり（入口の台本で必ず指す） |
+| Docker Desktop の上で、systemd と守りの設定が効くか | `privileged` なしでは systemd が起動できない。`privileged`＋`cgroup: private` で `running` になり、`ProtectSystem=full`（/etc に書けない）・`ProtectHome`（/home が見えない）・`PrivateTmp`（/tmp が自分だけ）・`StateDirectory`（書ける）が**全部効く** | 3.3 に箱の起動の設定と、`privileged` を使う理由を書いた |
+| Avast が WSL からの通信を邪魔しないか | WSL から AWS の入口（SSM・STS）へ https が証明書のエラーなしで届く | 本物の SSM の通路（`aws ssm start-session`）は、WSL に AWS CLI と session-manager-plugin を入れて、本物の EC2 を作ったとき（T-01）に確かめる。WSL にはまだ入っていない（3.4） |
