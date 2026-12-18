@@ -91,6 +91,7 @@ ansible/
 - 公開鍵は人ごとにちがうので箱の設計図に入れず、立てるときに環境変数 `PRACTICE_PUBKEY` で渡す。systemd は箱の環境変数をサービスに渡さないので、`practice-pubkey.service` が最初のプログラム（`/proc/1/environ`）から読んで置く。
 - `systemd-networkd-wait-online` は止めておく（mask）。箱の通信は Docker が用意するので、この係が 2 分待ち続け、Nginx とアプリ（`network-online.target` のあと）の起動が遅れるため。本物の EC2 では止めない（手順書では触らない）。
 - 練習用の鍵は WSL の `~/.ssh/id_practice`（合いことばなし・練習専用）。
+- 練習用の在庫表は、箱の身分証（ホスト鍵）を覚えない（`StrictHostKeyChecking=no`・`UserKnownHostsFile=/dev/null`）。箱は作り直すたびに身分証が変わり、同じ住所なので、覚えると作り直しのたびに止まるため（T-41）。手元だけの箱で、入口も 172.31.240.1 だけなので、なりすましの心配がない。本物の EC2 は 3.4 のとおり覚える。
 - SSH の入口は `172.31.240.1:2222` だけに開ける（WSL から見た Windows の住所。家の外からは届かない。場面 N-24）。住所は WSL を起動し直すと変わることがあるので、在庫表には書かず、流すときに渡す。
 - 偽の金庫 `/usr/local/bin/aws`：`secretsmanager get-secret-value` と聞かれたら、練習用の DB の利用者名とパスワードを `{"username":"…","password":"…"}` の形で返す。`/etc/taskmanagement-practice-fake-aws-fail` があると失敗を返す（T-85・T-87）。
 - 偽の cloud-init `/usr/local/bin/cloud-init`：`status --wait` と聞かれたら、`/etc/taskmanagement-practice-userdata-running` がある間は待ち、なくなったら `status: done` を返す（T-30）。

@@ -1,0 +1,322 @@
+# EC2 の中の準備（アプリの利用者・置き場所・設定・起動）の手順書（設計書 4 章。イシュー #73）
+#   流すときは入口の台本から：ansible/deploy.sh practice|ec2 [--key 鍵] [ほかの引数]
+#   段の番号は設計書 4 章の表の「順」と同じ
+#
+# いま作ってあるのは 0〜3 段（確かめて止まる段）と、13 段のうち「札を外す」だけ。4〜12 段はこのあと足す
+- name: EC2 に taskmanagement を置く
+  hosts: all
+  gather_facts: false
+  vars:
+    # リポジトリの一番上（この手順書の 1 つ上）。材料のパスはここから数える（設計書 3.8）
+    repo_root: "{{ playbook_dir | dirname }}"
+    # 材料の場所（-e で差しかえられる。相対ならリポジトリの一番上から、/ で始まればそのまま）
+    src_jar_dir: backend/build/libs
+    src_dist_dir: frontend/dist
+    src_nginx_template: nginx/default.conf.template
+    src_unit: deploy/taskmanagement.service
+    src_start_sh: deploy/start.sh
+    # 確かめる上限・場所（-e で差しかえられる。設計書 3.8）
+    health_wait_seconds: 120
+    disk_check_path: /opt
+    java_required_major: 21
+    nginx_required_version: "1.30"
+    python_supported_min: "3.9"
+    # 札と仕上げ済みの印の場所（設計書 4 章）
+    lock_path: /run/lock/taskmanagement-deploy
+    done_path: /var/lib/taskmanagement-deploy/done
+    # 材料のパスを、相対・絶対のどちらでも使える形にそろえる
+    jar_dir: "{{ src_jar_dir if src_jar_dir.startswith('/') else repo_root ~ '/' ~ src_jar_dir }}"
+    dist_dir: "{{ src_dist_dir if src_dist_dir.startswith('/') else repo_root ~ '/' ~ src_dist_dir }}"
+    # 「--tags restart」だけで流しているか（タグなしで流すと ansible_run_tags は ['all']）
+    restart_only: "{{ 'restart' in ansible_run_tags and 'all' not in ansible_run_tags }}"
+
+  tasks:
+    # ======================================================================
+    # 0 段：相手の確かめ（何も変えない）
+    # ======================================================================
+    - name: 0 段 相手の確かめ
+      tags: [deploy, restart]
+      block:
+        # 資格の確かめは手元で動かす（本物：aws sts get-caller-identity。練習：true）。下見のときも動かす
+        - name: 0 資格を確かめる（手元）
+          ansible.builtin.command: "{{ credential_check_cmd }}"
+          delegate_to: localhost
+          become: false
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: credential_check
+
+        - name: 0 資格が切れていれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              資格の確かめ（credential_check_cmd：{{ credential_check_cmd }}）が失敗しました。
+              AWS の資格（sts）が切れていないかを見て、取り直してから流してください。何も変えていません
+          when: credential_check.rc != 0
+
+        - name: 0 target_kind が正しく書かれているか
+          ansible.builtin.fail:
+            msg: "在庫表の target_kind は practice か ec2 にしてください。何も変えていません"
+          when: target_kind | default('') not in ['practice', 'ec2']
+
+        - name: 0 練習用の箱の目印を見る
+          ansible.builtin.stat:
+            path: /etc/taskmanagement-practice
+          register: practice_mark
+
+        # 練習用の在庫表で本物を指した・その逆、を防ぐ（設計書 3.2・場面 N-7）
+        - name: 0 目印と target_kind が合わなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              相手の取りちがえです：在庫表は target_kind={{ target_kind }} ですが、
+              相手には練習用の目印 /etc/taskmanagement-practice が{{ 'あります' if practice_mark.stat.exists else 'ありません' }}。
+              在庫表と住所を見直してください。何も変えていません
+          when: (target_kind == 'practice') != practice_mark.stat.exists
+
+    # ======================================================================
+    # 1 段：札を取る（2 本目を止める。決めたこと 8・13）
+    # ======================================================================
+    - name: 1 段 札を取る
+      tags: [deploy, restart]
+      block:
+        # この回の印（札の中に書き、外すときに「自分の札か」を見分ける）
+        - name: 1 この回の印を決める
+          ansible.builtin.set_fact:
+            run_id: "{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=16) }}"
+            run_who: "{{ lookup('ansible.builtin.env', 'USER') }}@{{ lookup('ansible.builtin.pipe', 'hostname') }}"
+
+        # 札を作る。noclobber にすると、もう札があるときは作らずに失敗する（あるかを見てから作る、の間に 2 本目が入りこまない）
+        - name: 1 札を作る
+          ansible.builtin.shell: |
+            set -o noclobber
+            printf 'id=%s\nwhen=%s\nwho=%s\n' '{{ run_id }}' "$(date '+%Y-%m-%d %H:%M:%S %z')" '{{ run_who }}' > {{ lock_path }}
+          changed_when: false
+          failed_when: false
+          register: lock_take
+          when: not ansible_check_mode
+
+        # 下見（--check）は札を作らず、あるかを見るだけ（決めたこと 13）
+        - name: 1 札があるかを見る
+          ansible.builtin.stat:
+            path: "{{ lock_path }}"
+          register: lock_stat
+          when: ansible_check_mode
+
+        - name: 1 札があれば中身を読む
+          ansible.builtin.slurp:
+            src: "{{ lock_path }}"
+          register: lock_holder
+          failed_when: false
+          when: >-
+            (not ansible_check_mode and lock_take.rc != 0) or
+            (ansible_check_mode and lock_stat.stat.exists)
+
+        - name: 1 札があれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              札 {{ lock_path }} があります（中身：{{ (lock_holder.content | default('') | b64decode | trim | replace('\n', '、')) or '読めません' }}）。
+              ほかの回が流している途中か、前の回が途中で止まりました。流している人がいないことを確かめてから、
+              相手で「sudo rm {{ lock_path }}」として消し、もう一度流してください
+          when: lock_holder is not skipped
+
+    # ======================================================================
+    # 2〜3 段（と、restart の印の確かめ）：確かめて止まる段。止まったら、この回の札を外す（決めたこと 12）
+    # ======================================================================
+    - name: 2〜3 段 前提と値の確かめ
+      tags: [deploy, restart]
+      block:
+        # ---------------------------------------------------------------- 2 段：前提の検査
+        - name: 2 相手の Python の版を聞く
+          ansible.builtin.setup:
+            gather_subset: ['!all', 'min']
+
+        - name: 2 相手の Python が範囲の外なら止まる
+          ansible.builtin.fail:
+            msg: >-
+              相手の Python {{ ansible_facts.python_version }} は対応の範囲の外です（{{ python_supported_min }} 以上）。何も変えていません
+          when: ansible_facts.python_version is version(python_supported_min, '<')
+
+        # user_data（Java・Nginx を入れる準備）が終わるまで待つ。終わらないまま 15 分たったら止まる
+        - name: 2 user_data の終わりを待つ
+          ansible.builtin.command: timeout 900 cloud-init status --wait
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: cloud_init
+
+        - name: 2 user_data が終わらない・失敗していれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ 'user_data が 15 分たっても終わりません' if cloud_init.rc == 124 else 'user_data が失敗しています' }}
+              （相手で「sudo cloud-init status --long」を見てください）。何も変えていません
+          when: cloud_init.rc != 0
+
+        - name: 2 Java の版を聞く
+          ansible.builtin.command: java -version
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: java_version
+
+        # java -version は版を標準エラーに出す（例：openjdk version "21.0.13.1"）
+        - name: 2 Java が足りなければ止まる
+          ansible.builtin.fail:
+            msg: "Java {{ java_required_major }} がありません（user_data の 2. を見てください）。何も変えていません"
+          when: >-
+            java_version.rc != 0 or
+            (java_version.stderr is not search('version "' ~ java_required_major ~ '[."]'))
+
+        - name: 2 Nginx の版を聞く
+          ansible.builtin.command: nginx -v
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: nginx_version
+
+        # nginx -v も版を標準エラーに出す（例：nginx version: nginx/1.30.8）
+        - name: 2 Nginx が足りなければ止まる
+          ansible.builtin.fail:
+            msg: "nginx {{ nginx_required_version }} がありません（user_data の 3. を見てください）。何も変えていません"
+          when: >-
+            nginx_version.rc != 0 or
+            (nginx_version.stderr is not search('nginx/' ~ (nginx_required_version | regex_escape) ~ '\.'))
+
+        # swap は本物の EC2 だけ（コンテナには swap を作れない。設計書 3.2）
+        - name: 2 swap を見る（本物だけ）
+          ansible.builtin.command: swapon --show --noheadings
+          check_mode: false
+          changed_when: false
+          register: swap_show
+          when: target_kind == 'ec2'
+
+        - name: 2 swap がなければ止まる（本物だけ）
+          ansible.builtin.fail:
+            msg: "swap がありません（user_data の 1. を見てください）。何も変えていません"
+          when: target_kind == 'ec2' and (swap_show.stdout | trim) == ''
+
+        # 送る jar を手元で探す（数の確かめは 3 段。ここではディスクの空きの計算に大きさを使う）
+        - name: 2 送る jar を手元で探す
+          ansible.builtin.find:
+            paths: "{{ jar_dir }}"
+            patterns: "backend-*.jar"
+            excludes: "*-plain.jar"
+          delegate_to: localhost
+          become: false
+          register: jar_found
+
+        - name: 2 ディスクの空きを聞く
+          ansible.builtin.shell: |
+            set -o pipefail
+            df -B1 --output=avail {{ disk_check_path | quote }} | tail -n 1
+          args:
+            executable: /bin/bash
+          check_mode: false
+          changed_when: false
+          register: disk_avail
+          when: jar_found.matched == 1
+
+        # 空き（バイト）が jar の大きさの 2 倍以上なら通る。ちょうど 2 倍も通る（設計書 4 章 2 段）
+        - name: 2 ディスクの空きが足りなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              ディスクの空きが足りません（{{ disk_check_path }} の空き {{ disk_avail.stdout | trim }} バイト、
+              要る分 {{ jar_found.files[0].size * 2 }} バイト＝jar の 2 倍）。何も変えていません
+          when:
+            - jar_found.matched == 1
+            - (disk_avail.stdout | trim | int) < (jar_found.files[0].size * 2)
+
+        # ---------------------------------------------------------------- restart の印の確かめ（設計書 4 章の箇条書き）
+        - name: R 仕上げ済みの印を見る（restart のとき）
+          ansible.builtin.stat:
+            path: "{{ done_path }}"
+          register: done_stat
+          when: restart_only | bool
+
+        # 印がないまま restart だけ流して印を書くと、抜けた Nginx の reload や設定の置き直しが二度と起きないので止める
+        - name: R 印がなければ止まる（restart のとき）
+          ansible.builtin.fail:
+            msg: >-
+              前の回が途中で止まっています（仕上げ済みの印 {{ done_path }} がありません）。
+              --tags を付けずに流してください。何も変えていません
+          when: restart_only | bool and not done_stat.stat.exists
+
+        # ---------------------------------------------------------------- 3 段：値の確かめ（restart のときは動かさない）
+        # db_host は「住所:番号」。前後の空白・番号なし・住所なしは止める（中身は記録に出さない）
+        - name: 3 db_host の形を確かめる
+          ansible.builtin.fail:
+            msg: "db_host の形がちがいます（「住所:番号」の形。例：xxx.rds.amazonaws.com:5432。前後の空白も不可）。何も変えていません"
+          when: >-
+            not restart_only | bool and (
+              (db_host | default('') | string) is not match('^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$') or
+              ((db_host | string).split(':')[-1] | int) < 1 or
+              ((db_host | string).split(':')[-1] | int) > 65535
+            )
+
+        # 金庫の場所は ap-southeast-2 の、RDS が作った金庫（rds!db- で始まる）だけ
+        - name: 3 db_secret_arn の形を確かめる
+          ansible.builtin.fail:
+            msg: >-
+              db_secret_arn の形がちがいます（arn:aws:secretsmanager:ap-southeast-2:<12 けたの数字>:secret:rds!db-… の形。
+              terraform output db_master_secret_arn の値）。何も変えていません
+          when: >-
+            not restart_only | bool and
+            (db_secret_arn | default('') | string) is not match('^arn:aws:secretsmanager:ap-southeast-2:[0-9]{12}:secret:rds!db-[A-Za-z0-9-]+$')
+
+        - name: 3 jar がちょうど 1 つか
+          vars:
+            jar_names: "{{ jar_found.files | map(attribute='path') | map('basename') | sort | join('、') }}"
+          ansible.builtin.fail:
+            msg: >-
+              jar がちょうど 1 つではありません（{{ jar_found.matched }} 個{{ ('：' ~ jar_names) if jar_found.matched > 0 else '' }}）。
+              {{ jar_dir }} に backend-*.jar（-plain.jar を除く）を 1 つだけ置いてください（backend で ./gradlew bootJar）。何も変えていません
+          when: not restart_only | bool and jar_found.matched != 1
+
+        - name: 3 画面のファイル（dist）を手元で見る
+          ansible.builtin.stat:
+            path: "{{ dist_dir }}/index.html"
+          delegate_to: localhost
+          become: false
+          register: dist_index
+          when: not restart_only | bool
+
+        - name: 3 dist の置き場を手元で見る
+          ansible.builtin.stat:
+            path: "{{ dist_dir }}"
+          delegate_to: localhost
+          become: false
+          register: dist_stat
+          when: not restart_only | bool
+
+        - name: 3 dist か index.html がなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ ('dist がありません（' ~ dist_dir ~ '）') if not (dist_stat.stat.isdir | default(false))
+                 else ('dist に index.html がありません（' ~ dist_dir ~ '）') }}。
+              frontend で npm run build してください。何も変えていません
+          when: not restart_only | bool and not dist_index.stat.exists
+
+      rescue:
+        # ここまでは相手を何も変えていないので、この回が取った札だけを外してから止まる（決めたこと 12）
+        - name: 止まる前に、この回の札を外す
+          ansible.builtin.shell: |
+            if grep -qxF 'id={{ run_id }}' {{ lock_path }} 2>/dev/null; then
+              rm -f {{ lock_path }}
+            fi
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: 止まる
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_result.msg | default('確かめの途中で失敗しました') }}"
+
+    # ======================================================================
+    # 13 段：仕上げ（いまは札を外すだけ。仕上げ済みの印は 4〜12 段といっしょに足す）
+    # ======================================================================
+    - name: 13 札を外す
+      ansible.builtin.shell: |
+        if grep -qxF 'id={{ run_id }}' {{ lock_path }} 2>/dev/null; then
+          rm -f {{ lock_path }}
+        fi
+      changed_when: false
+      when: not ansible_check_mode
+      tags: [deploy, restart]

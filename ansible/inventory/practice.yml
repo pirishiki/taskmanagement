@@ -1,0 +1,17 @@
+# 練習用の箱の在庫表（設計書 3.2・3.3）。値は練習用の偽物だけなので Git に入れる
+#   住所（ansible_host・ansible_port）は WSL を起動し直すと変わることがあるので、ここには書かず、流すときに渡す（T-04）：
+#     ansible/deploy.sh practice -e ansible_host=<Windows の住所> -e ansible_port=2222
+all:
+  hosts:
+    practice:
+      ansible_user: ec2-user
+      ansible_become: true
+      # 箱は作り直すたびにサーバーの身分証（ホスト鍵）が変わる。手元だけの練習の箱なので、身分証を覚えない（T-41）。
+      # 本物の EC2 は覚える（ec2.yml.example。設計書 3.4）
+      ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+      target_kind: practice
+      # 練習用の箱には AWS の資格がないので、資格の確かめはいつも成功にする（設計書 3.2・3.8）
+      credential_check_cmd: "true"
+      # 練習用の DB（compose.yml の practice-db）と、偽の金庫の場所（偽物。! が入るので引用符で囲む）
+      db_host: "practice-db:5432"
+      db_secret_arn: "arn:aws:secretsmanager:ap-southeast-2:123456789012:secret:rds!db-practice-AbCdEf"
