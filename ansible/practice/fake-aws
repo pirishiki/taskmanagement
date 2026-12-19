@@ -9,7 +9,16 @@ FAIL_MARK=/etc/taskmanagement-practice-fake-aws-fail
 
 if [ "${1:-}" = "secretsmanager" ] && [ "${2:-}" = "get-secret-value" ]; then
   if [ -e "$FAIL_MARK" ]; then
+    # 本物の AWS は、権限がないときのエラーの文に、頼まれた金庫の場所（ARN）を入れる。同じ形にする
+    # （アプリの記録に金庫の場所が出る＝手順書がそれを記録に出さないことを、T-57 で確かめられる）
+    secret_id=""
+    prev=""
+    for a in "$@"; do
+      [ "$prev" = "--secret-id" ] && secret_id=$a
+      prev=$a
+    done
     echo "偽の金庫：失敗の印（$FAIL_MARK）があるので、わざと失敗します" >&2
+    echo "An error occurred (AccessDeniedException) when calling the GetSecretValue operation: not authorized on resource: $secret_id" >&2
     exit 254
   fi
   # 練習用の DB（compose.yml の practice-db）の利用者とパスワード。練習用の偽物で、本物ではない

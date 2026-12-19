@@ -82,11 +82,12 @@ jobs:
       # デプロイの手順（シェル）の校正係。GitHub のサーバーには ShellCheck が最初から入っている
       - name: ShellCheck
         run: shellcheck deploy/*.sh ansible/deploy.sh ansible/practice/test.sh ansible/practice/fake-aws ansible/practice/fake-cloud-init
-      # Ansible の手順書の校正係（ansible/.ansible-lint の production の決まり）。手元と同じ版に固定する
-      # GitHub のサーバーの python3（3.12）に、使い捨ての置き場（venv）を作って入れる
+      # Ansible の手順書の校正係（ansible/.ansible-lint の production の決まり）
+      # GitHub のサーバーの python3（3.12）に、使い捨ての置き場（venv）を作って入れる。
+      # 版は ansible/constraints-lint.txt の 1 か所で決める（ansible-lint が使う部品の版まで全部。あとで勝手に変わらないように）
       - name: ansible-lint
         working-directory: ansible
         run: |
           python3 -m venv "$RUNNER_TEMP/ansible-lint"
-          "$RUNNER_TEMP/ansible-lint/bin/pip" install --quiet ansible-core==2.20.1 ansible-lint==26.1.1
+          "$RUNNER_TEMP/ansible-lint/bin/pip" install --quiet -c constraints-lint.txt ansible-core ansible-lint
           "$RUNNER_TEMP/ansible-lint/bin/ansible-lint" deploy.yml inventory/practice.yml

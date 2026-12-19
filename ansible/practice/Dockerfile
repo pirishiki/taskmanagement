@@ -5,10 +5,10 @@
 FROM amazonlinux:2023
 
 # systemd（アプリと Nginx を動かし続ける係）・sshd（Ansible の入口）・sudo（ec2-user が root になる）・
-# python3（Ansible が相手で動かす）と、本物の EC2 に最初からある道具
+# python3（Ansible が相手で動かす）と、本物の EC2 に最初からある道具（iproute の ss は 12 段が 8080 番の持ち主を見るのに使う）
 #   rsync は入れない（本物の user_data も入れない。箱にだけあると「練習では通るのに本物で失敗する」ため）
 RUN dnf -y install systemd openssh-server sudo python3 shadow-utils \
-      procps-ng util-linux findutils tar gzip unzip which \
+      procps-ng util-linux findutils tar gzip unzip which iproute \
  && dnf clean all
 
 # user_data の 2. と同じ：Java 21（Amazon Corretto）

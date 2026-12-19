@@ -11,3 +11,4 @@ ansible/practice/fake-aws        text eol=lf
 ansible/practice/fake-cloud-init text eol=lf
 ansible/.ansible-lint            text eol=lf
 ansible/inventory/*.example      text eol=lf
+ansible/constraints-lint.txt     text eol=lf

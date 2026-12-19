@@ -57,13 +57,52 @@ fi
 # ---------------------------------------------------------------- 2. 設定ファイルを必ず指す
 export ANSIBLE_CONFIG=$ANS_DIR/ansible.cfg
 
+# ---------------------------------------------------------------- 2.5 ansible-playbook に渡す引数を確かめる（設計書 3.7）
+# 決めた流し方（タグなし・--tags restart、それぞれ --check をつけてもよい）だけを通す。
+# 「断る引数」を並べるのではなく「許す引数」を並べ、それ以外は全部断る（新しい引数が増えても、すり抜けない）。
+#   --skip-tags・--start-at-task・--step・ほかの --tags は、札・確かめ・再起動の決まりを外れて相手を変えられるので許さない
+#   （手順書の 0 段目でも同じ決まりを確かめる。入口で断るのは、早く・わかりやすく知らせるため。設計書 4 章）
+want_version=0
+i=1
+while [ "$i" -le $# ]; do
+  arg=${!i}
+  case "$arg" in
+    --version)
+      want_version=1
+      ;;
+    --check | -C | --diff | -D | -v | -vv | -vvv | -vvvv | --verbose)
+      ;;
+    --tags=restart | --extra-vars=* | --timeout=*)
+      ;;
+    -e?* | -T?*)
+      # -e値・-T値（すき間なし）の形
+      ;;
+    --tags)
+      # --tags は restart だけ（タグなし＝ふつうの回）
+      i=$((i + 1))
+      if [ "${!i:-}" != "restart" ]; then
+        echo "--tags は restart だけ使えます（ふつうの回は --tags を付けません。設計書 4 章）" >&2
+        exit 2
+      fi
+      ;;
+    -e | --extra-vars | -T | --timeout)
+      # 値を 1 つ受け取る引数
+      i=$((i + 1))
+      [ "$i" -le $# ] || usage
+      ;;
+    *)
+      echo "引数 $arg はこの入口では使えません（使えるもの：--tags restart・--check・--diff・-v・-e・-T・--version。設計書 3.7）" >&2
+      exit 2
+      ;;
+  esac
+  i=$((i + 1))
+done
+
 # 「--version」だけは相手につながないので、鍵の確かめをせずにそのまま渡す（設定が読まれたかを見る用。T-101）
 #   （ほかの引数のあとに書かれていてもよい）
-for arg in "$@"; do
-  if [ "$arg" = "--version" ]; then
-    exec ansible-playbook --version
-  fi
-done
+if [ "$want_version" = 1 ]; then
+  exec ansible-playbook --version
+fi
 
 # ---------------------------------------------------------------- 3. 鍵の確かめ
 if [ ! -f "$key" ]; then
@@ -95,5 +134,6 @@ else
 fi
 
 # ---------------------------------------------------------------- 4. 手順書を流す
-cd "$ANS_DIR"
-exec ansible-playbook -i "$inventory" --private-key "$key" deploy.yml "$@"
+# 呼んだ場所のまま流す（cd しない）。--key・-e @ファイル などの相対パスが、打った人の思う場所のまま効くようにするため。
+# ansible/ の中のものは全部、絶対パス（$ANS_DIR）で指す
+exec ansible-playbook -i "$inventory" --private-key "$key" "$ANS_DIR/deploy.yml" "$@"

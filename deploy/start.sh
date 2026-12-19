@@ -35,4 +35,6 @@ export DB_USERNAME DB_PASSWORD
 export SERVER_ADDRESS=127.0.0.1
 
 # EC2 は 1GB しかないので、Java が使うメモリ（作業机）の上限を 384MB にする
+# exec で、この台本を java に入れかえる（systemd の MainPID が java 本人になる）。
+# exec を外すと MainPID が台本のままになり、Ansible の 12 段の「8080 番の持ち主がアプリ本人か」が必ず止まる
 exec java -Xms128m -Xmx384m -jar /opt/taskmanagement/app.jar
