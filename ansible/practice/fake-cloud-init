@@ -1,0 +1,44 @@
+#!/bin/bash
+# 偽の cloud-init（練習用の箱にだけ置く。設計書 3.3）
+#   本物の EC2 では「cloud-init status --wait」が、user_data（Java・Nginx を入れる準備）の終わりを待つ。
+#   練習用の箱には user_data がないので、/etc/taskmanagement-practice-userdata-running がある間を「準備の途中」とみなして待つ（T-30）
+#   /etc/taskmanagement-practice-userdata-rc があると、終わったときの数字をその中身にする
+#   （本物の新しい cloud-init は、警告つきで終わると 2、失敗すると 1 を返す。T-110）
+set -euo pipefail
+
+RUNNING_MARK=/etc/taskmanagement-practice-userdata-running
+RC_FILE=/etc/taskmanagement-practice-userdata-rc
+
+# 終わったときの数字（印がなければ 0）
+done_rc() {
+  if [ -f "$RC_FILE" ]; then
+    tr -dc '0-9' <"$RC_FILE"
+  else
+    echo 0
+  fi
+}
+
+if [ "${1:-}" = "status" ]; then
+  if [ "${2:-}" = "--wait" ]; then
+    # 印が消えるまで 1 秒ごとに見る（本物も終わるまで返らない）
+    while [ -e "$RUNNING_MARK" ]; do
+      sleep 1
+    done
+    echo "status: done"
+    exit "$(done_rc)"
+  fi
+  if [ "${2:-}" = "--long" ]; then
+    echo "status: done"
+    echo "practice: done_rc=$(done_rc)"
+    exit "$(done_rc)"
+  fi
+  if [ -e "$RUNNING_MARK" ]; then
+    echo "status: running"
+  else
+    echo "status: done"
+  fi
+  exit 0
+fi
+
+echo "偽の cloud-init：この箱では status だけに答えます（来た引数：$*）" >&2
+exit 2

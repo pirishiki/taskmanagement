@@ -1,0 +1,3 @@
+# 本物の EC2 の在庫表（住所・DB の住所・金庫の場所が入る）は Git に入れない（設計書 3.2・T-93）
+# 作り方：inventory/ec2.yml.example を写して、値を埋める
+inventory/ec2.yml

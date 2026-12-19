@@ -2,3 +2,13 @@
 # Windows の形（CRLF）になると、Linux では「見えない文字」が増えて動かなくなる
 *.sh      text eol=lf
 *.service text eol=lf
+# Ansible で使うファイルと、Nginx のひな形・練習用の箱（イシュー #73。どこから流しても中身が同じに見えるように）
+*.yml      text eol=lf
+*.cfg      text eol=lf
+*.template text eol=lf
+Dockerfile text eol=lf
+ansible/practice/fake-aws        text eol=lf
+ansible/practice/fake-cloud-init text eol=lf
+ansible/.ansible-lint            text eol=lf
+ansible/inventory/*.example      text eol=lf
+ansible/constraints-lint.txt     text eol=lf

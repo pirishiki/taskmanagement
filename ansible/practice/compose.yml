@@ -1,0 +1,51 @@
+# 練習用の箱と練習用の DB（設計書 3.3）
+#
+# 立てる（Windows の Git Bash から。リポジトリの一番上で）：
+#   MSYS_NO_PATHCONV=1 PRACTICE_PUBKEY="$(wsl -d Ubuntu -- cat /home/<WSL の名前>/.ssh/id_practice.pub | tr -d '\r')" \
+#     docker compose -f ansible/practice/compose.yml up -d --build
+#   ※ MSYS_NO_PATHCONV=1：Git Bash が /home/… を Windows のパスに書きかえるのを止める
+#   ※ tr -d '\r'：wsl から受け取った行の終わりの CR を消す（残ると鍵が合わない）
+# 止めて片づける（このファイルを読まずに、組の名前で止める。どのフォルダーからでもよい）：
+#   docker compose -p taskmanagement-practice down
+#   ※ -f でこのファイルを指すと、止めるだけでも PRACTICE_PUBKEY がないと止まるため
+#
+# ・名前（name: taskmanagement-practice）を分けてあるので、RaiseChat やアプリの開発用の DB には触らない
+# ・SSH の入口は 172.31.240.1:2222 だけ（WSL から見た Windows の住所。家の外からは届かない。場面 N-24）
+#   WSL を起動し直して住所が変わったら、PRACTICE_BIND で渡す
+name: taskmanagement-practice
+
+services:
+  practice-app:
+    build: .
+    container_name: practice-app
+    hostname: practice-app
+    # systemd を最初のプログラムとして動かすのに要る（設計書 3.3・9 章。ないと cgroup が読み取り専用で起動できない）
+    privileged: true
+    cgroup: private
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    stop_signal: SIGRTMIN+3
+    environment:
+      PRACTICE_PUBKEY: ${PRACTICE_PUBKEY:?PRACTICE_PUBKEY に練習用の公開鍵を入れてください（このファイルの先頭）}
+    ports:
+      - "${PRACTICE_BIND:-172.31.240.1}:2222:22"
+    depends_on:
+      practice-db:
+        condition: service_healthy
+
+  practice-db:
+    image: postgres:17
+    container_name: practice-db
+    environment:
+      POSTGRES_DB: taskdb
+      # 練習用の偽物の値（fake-aws が返す値と同じ）。本物の合いカギではない
+      POSTGRES_USER: taskuser
+      POSTGRES_PASSWORD: practice-only-pass
+    # 外には開けない（箱どうしの中だけでつなぐ）
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskuser -d taskdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

@@ -1,0 +1,1582 @@
+# EC2 の中の準備（アプリの利用者・置き場所・設定・起動）の手順書（設計書 4 章。イシュー #73）
+#   流すときは入口の台本から：ansible/deploy.sh practice|ec2 [--key 鍵] [ほかの引数]
+#   段の番号は設計書 4 章の表の「順」と同じ
+#
+# 守る決まり（設計書 4.1 の不変条件）：
+#   I1 仕上げ済みの印があるなら、動いているアプリと Nginx は、いま置かれているファイルで起きていて、12 段の確かめを通っている
+#   I2 相手を変える段（4 段より後）は、札を取って 0〜3 段の確かめを通った回でしか動かない
+#   I3 壊れた Nginx の設定を、本番の場所に一度も置かない（3 段で、写しの中で確かめてから置く）
+#   I4 記録に秘密の値（DB のパスワード・金庫の値・DB の住所・金庫の場所・アカウント番号）を出さない
+#      （インスタンス ID・鍵のファイルの場所・AWS のプロファイル名は秘密に入れない。設計書の決めたこと 24）
+#   I5 札は、自分の回が作ったものだけを外す
+#
+# 名前の決まり（I2 を -e で破られないため。設計書 3.8）：
+#   外から -e で渡せるのは、下の vars の名前（設計書 3.8 の表）と在庫表の値だけ。
+#   手順書の中で作る名前（覚えておく値・結果・ループの名前）は、全部「_tm_」で始める。
+#   -e は手順書の中のどの値よりも強いので、中の名前を外から渡されると決まりが外れる。そこで 0 段の最初で、
+#   「_tm_」で始まる名前が 1 つでもあれば止まる（T-107）
+#
+# 再起動の決め方（設計書 4 章・場面 N-1）：handler（最後にまとめて動く係）は使わない。
+#   handler は play の終わりに回されるので、12 段の「起きるのを待つ」が再起動より先に走ってしまう。
+#   そこで 6〜8 段の結果（changed）を覚えておき、11 段で「再起動するか」をはっきり決めて、12 段より前に済ませる
+- name: EC2 に taskmanagement を置く
+  hosts: all
+  gather_facts: false
+  vars:
+    # 材料の場所（-e で差しかえられる。相対ならリポジトリの一番上から、/ で始まればそのまま）
+    src_jar_dir: backend/build/libs
+    src_dist_dir: frontend/dist
+    src_nginx_template: nginx/default.conf.template
+    src_unit: deploy/taskmanagement.service
+    src_start_sh: deploy/start.sh
+    # 確かめる上限・場所（-e で差しかえられる。設計書 3.8）
+    health_wait_seconds: 120
+    disk_check_path: /opt
+    java_required_major: 21
+    nginx_required_version: "1.30"
+    python_supported_min: "3.9"
+
+  tasks:
+    # ======================================================================
+    # 0 段：流し方と相手の確かめ（何も変えない）
+    # ======================================================================
+    - name: 0 段 流し方と相手の確かめ
+      tags: [deploy, restart]
+      block:
+        # -e で中の名前を渡すと、札・印・再起動の決まりを外から書きかえられるので、最初に止める（名前の決まりは先頭）
+        - name: 0 中で使う名前（_tm_ で始まる）が外から渡されていれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              -e か在庫表で、手順書の中で使う名前（{{ query('ansible.builtin.varnames', '^_tm_') | join('、') }}）が渡されています。
+              外から渡せるのは設計書 3.8 の表の名前だけです。何も変えていません
+          when: query('ansible.builtin.varnames', '^_tm_') | length > 0
+
+        # 部品を動かす Python を外から変えると、0 段が版を確かめた Python と、部品を動かす Python が分かれる。
+        # しかも -e は手元（delegate_to: localhost）の部品にも効き、手元の確かめまで理由のちがう失敗になる。そこで渡されたら断る
+        - name: 0 ansible_python_interpreter が渡されていれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              ansible_python_interpreter（{{ ansible_python_interpreter }}）は渡せません。相手の Python は
+              ansible/ansible.cfg の interpreter_python の 1 つに決めてあり、0 段がその版を確かめます（設計書 3.8）。何も変えていません
+          when: ansible_python_interpreter is defined
+
+        # 決めた流し方は「タグなし（ふつうの回）」と「--tags restart（再起動だけ）」の 2 つだけ（それぞれ --check をつけてもよい）。
+        # --skip-tags・ほかの --tags の組み合わせは、札・確かめ・再起動の決まりを外れるので止める。
+        # ansible_run_tags・ansible_skip_tags は Ansible が決める値で、-e では書きかえられない
+        - name: 0 引数の組み合わせが決めた流し方でなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              流し方は「タグなし」か「--tags restart」だけです（来たもの：--tags {{ ansible_run_tags | join(',') }}、
+              --skip-tags {{ ansible_skip_tags | join(',') or 'なし' }}）。入口の台本 ansible/deploy.sh から流してください。何も変えていません
+          # ansible_run_tags は一覧（list）とは限らない形で入るので、並べて文字にしてから比べる
+          when: (ansible_run_tags | list | sort | join(',')) not in ['all', 'restart'] or ansible_skip_tags | length > 0
+
+        # -e で差しかえられる調整値（設計書 3.8 の表）の形を、使う前に確かめる。形がちがうと、あとの段で
+        # 「打ち切らない」（health_wait_seconds=0 は timeout 0＝上限なしになり、札を持ったまま待ち続ける）や
+        # 「わけのわからない比べ方」になるため。前後の空白（改行もふくむ）がある値も断る
+        # 終わりは「$」ではなく「\Z」で比べる（Python の正規表現の $ は、終わりの改行の前にも合い、「21\n」を通してしまうため。3 段の db_host・db_secret_arn も同じ）
+        - name: 0 調整値の形がちがえば止まる
+          vars:
+            _tm_bad_values: >-
+              {{ (['health_wait_seconds'] if (health_wait_seconds | string) is not match('^[0-9]{1,5}\Z')
+                    or (health_wait_seconds | int) < 1 else [])
+                 + (['java_required_major'] if (java_required_major | string) is not match('^[1-9][0-9]{0,2}\Z') else [])
+                 + (['python_supported_min'] if (python_supported_min | string) is not match('^[0-9]{1,3}[.][0-9]{1,3}([.][0-9]{1,3})?\Z') else [])
+                 + (['nginx_required_version'] if (nginx_required_version | string) is not match('^[0-9]{1,3}[.][0-9]{1,3}\Z') else [])
+                 + (['disk_check_path'] if (disk_check_path | string) is not match('^/\S*\Z') else [])
+                 + (['src_jar_dir'] if (src_jar_dir | string | trim) == '' else [])
+                 + (['src_dist_dir'] if (src_dist_dir | string | trim) == '' else [])
+                 + (['src_nginx_template'] if (src_nginx_template | string | trim) == '' else [])
+                 + (['src_unit'] if (src_unit | string | trim) == '' else [])
+                 + (['src_start_sh'] if (src_start_sh | string | trim) == '' else [])
+                 + ([health_wait_seconds, java_required_major, python_supported_min, nginx_required_version, disk_check_path,
+                     src_jar_dir, src_dist_dir, src_nginx_template, src_unit, src_start_sh]
+                    | map('string') | reject('equalto', '') | select('search', '^[ \t\r\n]|[ \t\r\n]$') | list | length > 0)
+                   | ternary(['（前後に空白か改行のある値）'], []) }}
+          ansible.builtin.fail:
+            msg: >-
+              -e で渡した値の形がちがいます（{{ _tm_bad_values | join('、') }}）。
+              health_wait_seconds は 1 以上の整数、java_required_major は 1 以上の整数（3 けたまで）、python_supported_min は「3.9」「3.9.0」の形、nginx_required_version は「1.30」の形（頭 2 つ）、
+              disk_check_path は / で始まり空白や改行のない場所、src_ で始まるものは空でない場所です（設計書 3.8）。何も変えていません
+          when: _tm_bad_values | length > 0
+
+        # 中で使う決まった値（-e では変えられない。上の確かめを通ったあとに作る）
+        - name: 0 中で使う決まった値を作る
+          ansible.builtin.set_fact:
+            # 「--tags restart」だけで流しているか
+            _tm_restart_only: "{{ (ansible_run_tags | list | sort | join(',')) == 'restart' }}"
+            # 相手の Python（ansible.cfg の interpreter_python と同じ。T-107 で同じかを確かめる）。
+            # -e ansible_python_interpreter は 0 段の最初で断るので、部品はいつもこの Python で動く（確かめるものと使うものが同じ）
+            _tm_python: /usr/bin/python3
+            # 札は root だけが書ける /run に置く（/run/lock はだれでも書けるので、リンクを使ったいたずらができる）
+            _tm_lock_path: /run/taskmanagement-deploy.lock
+            # 仕上げ済みの印と、確かめ済みの Nginx の設定の置き場
+            _tm_state_dir: /var/lib/taskmanagement-deploy
+            _tm_done_path: /var/lib/taskmanagement-deploy/done
+            _tm_good_conf: /var/lib/taskmanagement-deploy/default.conf.good
+            # アプリの置き場所（設計書 3.9 の表）
+            _tm_app_user: taskmanagement
+            _tm_app_dir: /opt/taskmanagement
+            _tm_env_dir: /etc/taskmanagement
+            _tm_unit_dest: /etc/systemd/system/taskmanagement.service
+            _tm_html_dir: /usr/share/nginx/html
+            _tm_nginx_conf_dest: /etc/nginx/conf.d/default.conf
+            # リポジトリの一番上（この手順書の 1 つ上）。材料のパスはここから数える（設計書 3.8）
+            _tm_repo_root: "{{ playbook_dir | dirname }}"
+
+        # 材料のパスを、相対・絶対のどちらでも使える形にそろえる（上の _tm_repo_root を使うので別の task にする）
+        - name: 0 材料の場所を決める
+          ansible.builtin.set_fact:
+            _tm_jar_dir: "{{ src_jar_dir if src_jar_dir.startswith('/') else _tm_repo_root ~ '/' ~ src_jar_dir }}"
+            _tm_dist_dir: "{{ src_dist_dir if src_dist_dir.startswith('/') else _tm_repo_root ~ '/' ~ src_dist_dir }}"
+            _tm_start_sh_path: "{{ src_start_sh if src_start_sh.startswith('/') else _tm_repo_root ~ '/' ~ src_start_sh }}"
+            _tm_unit_path: "{{ src_unit if src_unit.startswith('/') else _tm_repo_root ~ '/' ~ src_unit }}"
+            _tm_nginx_template_path: >-
+              {{ src_nginx_template if src_nginx_template.startswith('/') else _tm_repo_root ~ '/' ~ src_nginx_template }}
+
+        # 資格の確かめは手元で動かす（本物：aws sts get-caller-identity。練習：true）。下見のときも動かす。
+        # 答え（アカウント番号・利用者の名前）も、エラーの文も記録に出さない（I4）。理由の見分けは下の task がする
+        - name: 0 資格を確かめる（手元）
+          ansible.builtin.command: "{{ credential_check_cmd }}"
+          delegate_to: localhost
+          become: false
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          no_log: true
+          register: _tm_credential
+
+        # エラーの文はそのまま出さず、決まった言い方で理由を出す（文の中にアカウント番号などが入ることがあるため）
+        - name: 0 資格が切れていれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ ('資格の確かめで、証明書の束が見つかりませんでした（SSL validation failed）。WSL では AWS_CA_BUNDLE で束を指してください（設計書 3.4）。'
+                  if 'SSL validation failed' in (_tm_credential.stderr | default(''))
+                  else 'AWS の資格（sts）が切れているか、ありません。取り直してから流してください。') }}
+              くわしい理由は、手元で「{{ credential_check_cmd }}」を流すと見えます。何も変えていません
+          when: _tm_credential.rc != 0
+
+        - name: 0 target_kind が正しく書かれているか
+          ansible.builtin.fail:
+            msg: "在庫表の target_kind は practice か ec2 にしてください。何も変えていません"
+          when: target_kind | default('') not in ['practice', 'ec2']
+
+        # Python を使わずに（raw）、相手の Python の版を聞く。Python が本当に古い・ないと、ほかの部品は全部動かず、
+        # 理由のわからないエラーになるため、ほかの部品より先に見る
+        - name: 0 相手の Python の版を聞く（Python を使わずに）
+          ansible.builtin.raw: >-
+            {{ _tm_python | quote }} -c 'import sys; print("%d.%d" % sys.version_info[:2])'
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_python_version
+
+        # 版の比べは strict（「3.9」と「3.9.0」を同じとみなす）。既定の loose だと「3.9」が「3.9.0」より小さいと出て、
+        # 下限ちょうどの相手を断ってしまう（T-107）
+        - name: 0 相手の Python がない・範囲の外なら止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ ('相手の Python（' ~ _tm_python ~ '）が動きません')
+                 if _tm_python_version.rc != 0
+                 else ('相手の Python ' ~ (_tm_python_version.stdout | trim)
+                       ~ ' は対応の範囲の外です（' ~ python_supported_min ~ ' 以上）') }}。何も変えていません
+          when: >-
+            _tm_python_version.rc != 0 or
+            (_tm_python_version.stdout | trim) is not version(python_supported_min, '>=', version_type='strict')
+
+        - name: 0 練習用の箱の目印を見る
+          ansible.builtin.stat:
+            path: /etc/taskmanagement-practice
+          register: _tm_practice_mark
+
+        # 練習用の在庫表で本物を指した・その逆、を防ぐ（設計書 3.2・場面 N-7）
+        - name: 0 目印と target_kind が合わなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              相手の取りちがえです：在庫表は target_kind={{ target_kind }} ですが、
+              相手には練習用の目印 /etc/taskmanagement-practice が{{ 'あります' if _tm_practice_mark.stat.exists else 'ありません' }}。
+              在庫表と住所を見直してください。何も変えていません
+          when: (target_kind == 'practice') != _tm_practice_mark.stat.exists
+
+    # ======================================================================
+    # 1 段：札を取る（2 本目を止める。決めたこと 8・13）
+    # ======================================================================
+    - name: 1 段 札を取る
+      tags: [deploy, restart]
+      block:
+        # この回の印（札の中に書き、外すときに「自分の札か」を見分ける。I5）
+        - name: 1 この回の印を決める
+          ansible.builtin.set_fact:
+            _tm_run_id: "{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_letters', 'digits'], length=16) }}"
+            _tm_run_who: "{{ lookup('ansible.builtin.env', 'USER') }}@{{ lookup('ansible.builtin.pipe', 'hostname') }}"
+
+        # 札を作る：中身を書き終えた一時ファイルを、ln（ハードリンク）で札の名前に付ける。
+        #   ln は「もうその名前があれば失敗する」を 1 回の操作で行うので、2 本が同時に来ても片方しか取れない。
+        #   中身は付ける前に書き終えているので、「空の札」「書きかけの札」はできない（書くのに失敗したら、付けずに止まる）
+        # 終わりの数字：0＝取れた／3＝もう札がある／それ以外＝札を作れない（理由を出す）
+        - name: 1 札を作る
+          ansible.builtin.shell: |
+            set -u
+            lock={{ _tm_lock_path | quote }}
+            tmp=$(mktemp "$lock.XXXXXX") || exit 1
+            now=$(date '+%Y-%m-%d %H:%M:%S %z')
+            if ! { chmod 644 "$tmp" && printf 'id=%s\nwhen=%s\nwho=%s\n' {{ _tm_run_id | quote }} "$now" {{ _tm_run_who | quote }} > "$tmp"; }; then
+              rm -f "$tmp"
+              echo "札の中身を書けませんでした（$lock の置き場がいっぱいなど）" >&2
+              exit 1
+            fi
+            # 「もう札がある」で失敗したのに、見に行ったら札がない＝ちょうど持ち主が外したところ。
+            # そのときは 1 回だけやり直す（やり直さないと「作れませんでした：File exists」と、ちがう理由で止まるため）
+            err=""
+            for _ in 1 2; do
+              if err=$(ln -T "$tmp" "$lock" 2>&1); then
+                rm -f "$tmp"
+                exit 0
+              fi
+              if [ -e "$lock" ] || [ -L "$lock" ]; then
+                rm -f "$tmp"
+                exit 3
+              fi
+            done
+            rm -f "$tmp"
+            echo "札を作れませんでした：$err" >&2
+            exit 1
+          args:
+            executable: /bin/bash
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_take
+          when: not ansible_check_mode
+
+        - name: 1 札を作れなければ止まる（札があるのとは別の理由）
+          ansible.builtin.fail:
+            msg: "{{ _tm_lock_take.stderr | trim }}。何も変えていません"
+          when: not ansible_check_mode and _tm_lock_take.rc not in [0, 3]
+
+        # 下見（--check）は札を作らず、あるかを見るだけ（決めたこと 13）
+        - name: 1 札があるかを見る
+          ansible.builtin.stat:
+            path: "{{ _tm_lock_path }}"
+          register: _tm_lock_stat
+          when: ansible_check_mode
+
+        - name: 1 札があれば中身を読む
+          ansible.builtin.slurp:
+            src: "{{ _tm_lock_path }}"
+          register: _tm_lock_holder
+          failed_when: false
+          when: >-
+            (not ansible_check_mode and _tm_lock_take.rc == 3) or
+            (ansible_check_mode and _tm_lock_stat.stat.exists)
+
+        # 札を取ってから何分たったか（when= から数える。知らせに出すだけで、何かを決めるのには使わない）
+        - name: 1 札を取ってからの時間を数える
+          ansible.builtin.shell: |
+            w=$(sed -n '/^when=/{s/^when=//p;q}' {{ _tm_lock_path | quote }} 2>/dev/null)
+            # when= がない・読めないときは何も出さない（date -d "" は「今日の 0 時」を返してしまうため）
+            [ -n "$w" ] || exit 0
+            t=$(date -d "$w" +%s 2>/dev/null) || exit 0
+            echo $(( ($(date +%s) - t) / 60 ))
+          args:
+            executable: /bin/bash
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_age
+          when: _tm_lock_holder is not skipped
+
+        # 動いている回の札を「止まった」と見まちがえて消すと、2 つの回が重なる。消す前に確かめる方法を出す（決めたこと 22）
+        - name: 1 札があれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              札 {{ _tm_lock_path }} があります（中身：{{ ((_tm_lock_holder.content | default("") | b64decode | trim).splitlines() | join("、")) or "読めません" }}
+              {{- ('。取ってから約 ' ~ (_tm_lock_age.stdout | trim) ~ ' 分') if (_tm_lock_age.stdout | default('') | trim) != '' else '' }}）。
+              ほかの回が流している途中か、前の回が途中で止まりました。
+              消す前に、札の who= の PC で「pgrep -af ansible-playbook」を見て、流している回がないことを確かめてください
+              （動いている回の札を消すと、その回は次の段の頭で止まり、仕上げ済みの印は書きません）。
+              ないと分かったら、相手で「sudo rm {{ _tm_lock_path }}」として消し、もう一度流してください
+          when: _tm_lock_holder is not skipped
+
+        # ここまで来たら、この回は札を持っている（下見は「札がない」を確かめた）。2〜3 段の最後で「確かめ済み」にする
+        - name: 1 札を持ったと覚える
+          ansible.builtin.set_fact:
+            _tm_lock_ok: true
+
+    # ======================================================================
+    # 2〜3 段（と、restart の印の確かめ）：確かめて止まる段。止まったら、この回の札を外す（決めたこと 12）
+    # ======================================================================
+    - name: 2〜3 段 前提と値の確かめ
+      tags: [deploy, restart]
+      block:
+        # ---------------------------------------------------------------- 2 段：前提の検査
+        # user_data（swap・Java・Nginx を入れる準備）が終わるまで待つ。終わらないまま 15 分たったら止まる。
+        # 成否は終わりの数字では決めない（数字の意味は cloud-init の版で変わる）。下で、user_data が作るはずのものが
+        # 全部そろっているかを 1 つずつ確かめて決める（infra/ec2.tf の user_data と同じ並び）
+        - name: 2 user_data の終わりを待つ
+          ansible.builtin.command: timeout 900 cloud-init status --wait
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_cloud_init
+
+        - name: 2 user_data が 15 分たっても終わらなければ止まる
+          ansible.builtin.fail:
+            msg: "user_data が 15 分たっても終わりません（相手で「sudo cloud-init status --long」を見てください）。何も変えていません"
+          when: _tm_cloud_init.rc == 124
+
+        # 0 以外の数字（警告つきで終わった・失敗した）のときは、くわしい様子を知らせとして出す（止めるかは下の確かめで決める）
+        - name: 2 user_data の終わりの数字が 0 でなければ、くわしい様子を聞く
+          ansible.builtin.command: cloud-init status --long
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_cloud_init_long
+          when: _tm_cloud_init.rc not in [0, 124]
+
+        - name: 2 くわしい様子を知らせる
+          ansible.builtin.debug:
+            msg: >-
+              user_data の終わりの数字は {{ _tm_cloud_init.rc }} でした（くわしい様子：{{ _tm_cloud_init_long.stdout_lines | join(' / ') }}）。
+              成否は、このあとの確かめ（swap・Java・Nginx）で決めます
+          when: _tm_cloud_init.rc not in [0, 124]
+
+        # user_data の 1.：swap が動いていて、再起動しても戻るように /etc/fstab に書いてある（本物だけ。コンテナには swap を作れない。設計書 3.2）
+        - name: 2 swap を見る（本物だけ）
+          ansible.builtin.shell: |
+            set -o pipefail
+            if [ -z "$(swapon --show --noheadings)" ]; then echo "swap が動いていません"; exit 1; fi
+            if ! grep -Eq '^/swapfile[[:space:]]+swap[[:space:]]' /etc/fstab; then echo "/etc/fstab に swap の行がありません（再起動すると swap が消えます）"; exit 1; fi
+          args:
+            executable: /bin/bash
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_swap
+          when: target_kind == 'ec2'
+
+        - name: 2 swap がそろっていなければ止まる（本物だけ）
+          ansible.builtin.fail:
+            msg: "{{ _tm_swap.stdout | trim }}（user_data の 1. を見てください）。何も変えていません"
+          when: target_kind == 'ec2' and _tm_swap.rc != 0
+
+        # user_data の 2.
+        - name: 2 Java の版を聞く
+          ansible.builtin.command: java -version
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_java_version
+
+        # java -version は版を標準エラーに出す（例：openjdk version "21.0.13.1"）
+        - name: 2 Java が足りなければ止まる
+          ansible.builtin.fail:
+            msg: "Java {{ java_required_major }} がありません（user_data の 2. を見てください）。何も変えていません"
+          when: >-
+            _tm_java_version.rc != 0 or
+            (_tm_java_version.stderr is not search('version "' ~ java_required_major ~ '[."]'))
+
+        # user_data の 3.
+        - name: 2 Nginx の版を聞く
+          ansible.builtin.command: nginx -v
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_nginx_version
+
+        # nginx -v も版を標準エラーに出す（例：nginx version: nginx/1.30.8）
+        - name: 2 Nginx が足りなければ止まる
+          ansible.builtin.fail:
+            msg: "nginx {{ nginx_required_version }} がありません（user_data の 3. を見てください）。何も変えていません"
+          when: >-
+            _tm_nginx_version.rc != 0 or
+            (_tm_nginx_version.stderr is not search('nginx/' ~ (nginx_required_version | regex_escape) ~ '\.'))
+
+        # user_data の最後の行（systemctl enable --now nginx）：相手を起動し直しても Nginx が自分で起きる
+        # systemd_service に名前だけを渡すと、何も変えずに今の状態（status）を返す
+        - name: 2 Nginx の自動起動を見る
+          ansible.builtin.systemd_service:
+            name: nginx
+          failed_when: false
+          register: _tm_nginx_unit
+
+        - name: 2 Nginx が自動起動になっていなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              Nginx が自動起動になっていません（{{ _tm_nginx_unit.status.UnitFileState | default('不明') }}。
+              user_data の 3. の最後の行を見てください）。何も変えていません
+          when: (_tm_nginx_unit.status.UnitFileState | default('')) != 'enabled'
+
+        # 3 段・12 段の確かめに使う道具（どれも Amazon Linux 2023 に最初からある）。ないと理由のちがう失敗になるので、ここで名前を出す
+        - name: 2 確かめに使う道具（curl・ss・timeout・flock）があるか
+          ansible.builtin.shell: |
+            missing=""
+            for t in curl ss timeout flock; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+            echo "$missing"
+          args:
+            executable: /bin/bash
+          check_mode: false
+          changed_when: false
+          register: _tm_tools
+
+        - name: 2 道具が足りなければ止まる
+          ansible.builtin.fail:
+            msg: "相手に{{ _tm_tools.stdout }} がありません。何も変えていません"
+          when: (_tm_tools.stdout | trim) != ''
+
+        # 送る jar を手元で探す（数の確かめは 3 段。ここではディスクの空きの計算に大きさを使う）
+        - name: 2 送る jar を手元で探す
+          ansible.builtin.find:
+            paths: "{{ _tm_jar_dir }}"
+            patterns: "backend-*.jar"
+            excludes: "*-plain.jar"
+          delegate_to: localhost
+          become: false
+          register: _tm_jar_found
+
+        - name: 2 ディスクの空きを聞く
+          ansible.builtin.shell: |
+            set -o pipefail
+            df -B1 --output=avail {{ disk_check_path | quote }} | tail -n 1
+          args:
+            executable: /bin/bash
+          check_mode: false
+          changed_when: false
+          register: _tm_disk_avail
+          when: _tm_jar_found.matched == 1
+
+        # 空き（バイト）が jar の大きさの 2 倍以上なら通る。ちょうど 2 倍も通る（設計書 4 章 2 段）
+        - name: 2 ディスクの空きが足りなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              ディスクの空きが足りません（{{ disk_check_path }} の空き {{ _tm_disk_avail.stdout | trim }} バイト、
+              要る分 {{ _tm_jar_found.files[0].size * 2 }} バイト＝jar の 2 倍）。何も変えていません
+          when:
+            - _tm_jar_found.matched == 1
+            - (_tm_disk_avail.stdout | trim | int) < (_tm_jar_found.files[0].size * 2)
+
+        # ---------------------------------------------------------------- 置き場のフォルダーがリンクでないか（restart でも見る）
+        # 手でリンクにされたフォルダーに書くと、その先（html の外・/etc の別の所）を消したり書きかえたりしてしまうので、
+        # 書く前に止める（中身のリンクは 9 段で消す）
+        - name: 置き場のフォルダーを見る（リンクをたどらない）
+          ansible.builtin.stat:
+            path: "{{ _tm_item }}"
+            follow: false
+          loop:
+            - "{{ _tm_app_dir }}"
+            - "{{ _tm_env_dir }}"
+            - "{{ _tm_state_dir }}"
+            - "{{ _tm_html_dir }}"
+            - "{{ _tm_nginx_conf_dest | dirname }}"
+          loop_control:
+            loop_var: _tm_item
+          register: _tm_place_dirs
+
+        - name: 置き場のフォルダーがリンク・フォルダー以外なら止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ _tm_bad | join('、') }} がフォルダーではありません（リンクか、ふつうのファイル）。
+              手で作りかえられています。中を確かめて、ふつうのフォルダーに戻してから流してください。何も変えていません
+          vars:
+            # リンクをたどらずに見ているので、リンクは isdir が偽になる（フォルダーを指すリンクも、ふつうのファイルも、ここで拾える）
+            _tm_bad: >-
+              {{ _tm_place_dirs.results | selectattr('stat.exists') | rejectattr('stat.isdir') | map(attribute='_tm_item') | list }}
+          when: _tm_bad | length > 0
+
+        # ---------------------------------------------------------------- restart の印の確かめ（設計書 4 章の箇条書き）
+        - name: R 仕上げ済みの印を見る（restart のとき）
+          ansible.builtin.stat:
+            path: "{{ _tm_done_path }}"
+          register: _tm_done_stat
+          when: _tm_restart_only | bool
+
+        # 印がないまま restart だけ流して印を書くと、抜けた Nginx の起こし直しや設定の置き直しが二度と起きないので止める
+        - name: R 印がなければ止まる（restart のとき）
+          ansible.builtin.fail:
+            msg: >-
+              前の回が途中で止まっています（仕上げ済みの印 {{ _tm_done_path }} がありません）。
+              --tags を付けずに流してください。何も変えていません
+          when: _tm_restart_only | bool and not _tm_done_stat.stat.exists
+
+        # ---------------------------------------------------------------- 3 段：値と材料の確かめ（restart のときは動かさない）
+        # db_host は「住所:番号」。前後の空白・番号なし・住所なしは止める（中身は記録に出さない）
+        - name: 3 db_host の形を確かめる
+          ansible.builtin.fail:
+            msg: "db_host の形がちがいます（「住所:番号」の形。例：xxx.rds.amazonaws.com:5432。前後の空白も不可）。何も変えていません"
+          when: >-
+            not _tm_restart_only | bool and (
+              (db_host | default('') | string) is not match('^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}\Z') or
+              ((db_host | string).split(':')[-1] | int) < 1 or
+              ((db_host | string).split(':')[-1] | int) > 65535
+            )
+
+        # 金庫の場所は ap-southeast-2 の、RDS が作った金庫（rds!db- で始まる）だけ
+        - name: 3 db_secret_arn の形を確かめる
+          ansible.builtin.fail:
+            msg: >-
+              db_secret_arn の形がちがいます（arn:aws:secretsmanager:ap-southeast-2:<12 けたの数字>:secret:rds!db-… の形。
+              terraform output db_master_secret_arn の値）。何も変えていません
+          when: >-
+            not _tm_restart_only | bool and
+            (db_secret_arn | default('') | string) is not match('^arn:aws:secretsmanager:ap-southeast-2:[0-9]{12}:secret:rds!db-[A-Za-z0-9-]+\Z')
+
+        - name: 3 jar がちょうど 1 つか
+          vars:
+            _tm_jar_names: "{{ _tm_jar_found.files | map(attribute='path') | map('basename') | sort | join('、') }}"
+          ansible.builtin.fail:
+            msg: >-
+              jar がちょうど 1 つではありません（{{ _tm_jar_found.matched }} 個{{ ('：' ~ _tm_jar_names) if _tm_jar_found.matched > 0 else '' }}）。
+              {{ _tm_jar_dir }} に backend-*.jar（-plain.jar を除く）を 1 つだけ置いてください（backend で ./gradlew bootJar）。何も変えていません
+          when: not _tm_restart_only | bool and _tm_jar_found.matched != 1
+
+        - name: 3 画面のファイル（dist）を手元で見る
+          ansible.builtin.stat:
+            path: "{{ _tm_dist_dir }}/index.html"
+          delegate_to: localhost
+          become: false
+          register: _tm_dist_index
+          when: not _tm_restart_only | bool
+
+        - name: 3 dist の置き場を手元で見る
+          ansible.builtin.stat:
+            path: "{{ _tm_dist_dir }}"
+          delegate_to: localhost
+          become: false
+          register: _tm_dist_stat
+          when: not _tm_restart_only | bool
+
+        - name: 3 dist か index.html がなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ ('dist がありません（' ~ _tm_dist_dir ~ '）') if not (_tm_dist_stat.stat.isdir | default(false))
+                 else ('dist に index.html がありません（' ~ _tm_dist_dir ~ '）') }}。
+              frontend で npm run build してください。何も変えていません
+          when: not _tm_restart_only | bool and not _tm_dist_index.stat.exists
+
+        # ひな形・unit・start.sh も、相手を変える前に確かめる（4 段より後で「ない」と止まると、札を手で消すことになるため）
+        - name: 3 ひな形・unit・start.sh を手元で見る
+          ansible.builtin.stat:
+            path: "{{ _tm_item }}"
+          loop:
+            - "{{ _tm_nginx_template_path }}"
+            - "{{ _tm_unit_path }}"
+            - "{{ _tm_start_sh_path }}"
+          loop_control:
+            loop_var: _tm_item
+          delegate_to: localhost
+          become: false
+          register: _tm_materials
+          when: not _tm_restart_only | bool
+
+        - name: 3 ひな形・unit・start.sh がなければ止まる
+          vars:
+            _tm_missing: >-
+              {{ _tm_materials.results | rejectattr('stat.isreg', 'defined') | map(attribute='_tm_item') | list
+                 + (_tm_materials.results | selectattr('stat.isreg', 'defined') | rejectattr('stat.isreg') | map(attribute='_tm_item') | list) }}
+          ansible.builtin.fail:
+            msg: "材料のファイルがありません（{{ _tm_missing | join('、') }}）。場所を見直してください。何も変えていません"
+          when: not _tm_restart_only | bool and _tm_missing | length > 0
+
+        # 材料が「ある」だけでなく「読める」かも、相手を変える前に確かめる（読めないと 4 段より後で止まり、札を手で消すことになるため）。
+        # dist の中にリンクがあれば断る（9 段は dist のふつうのファイルを 1 つずつ置くので、リンクは置かれず黙って抜けるため。
+        # npm run build の dist にリンクはできない）
+        - name: 3 手元の材料が読めるか
+          ansible.builtin.shell: |
+            set -u
+            for f in {{ ([_tm_jar_found.files[0].path] if _tm_jar_found.matched == 1 else []) | map('quote') | join(' ') }} \
+                     {{ _tm_nginx_template_path | quote }} {{ _tm_unit_path | quote }} {{ _tm_start_sh_path | quote }}; do
+              [ -r "$f" ] || printf '読めない：%s\n' "$f"
+            done
+            d={{ _tm_dist_dir | quote }}
+            find "$d" -type f ! -readable -printf '読めない：%p\n'
+            find "$d" -type d \( ! -readable -o ! -executable \) -printf '読めない：%p\n'
+            find "$d" -type l -printf 'リンク：%p\n'
+            # 名前に改行などの制御文字があると、9 段の記録（1 行 1 つ）が壊れるので断る（名前そのものは行を壊すので、入っているフォルダーを出す）
+            find "$d" -name "*[[:cntrl:]]*" -printf '名前に改行などの文字があるものが入っているフォルダー：%h\n'
+          args:
+            executable: /bin/bash
+          delegate_to: localhost
+          become: false
+          check_mode: false
+          changed_when: false
+          register: _tm_unreadable
+          when: not _tm_restart_only | bool
+
+        - name: 3 読めない材料・dist の中のリンクがあれば止まる
+          ansible.builtin.fail:
+            msg: >-
+              手元の材料に、読めないもの・リンク・名前に改行などの文字があるものがあります（{{ _tm_unreadable.stdout_lines | join('、') }}）。
+              権限を直すか、リンクをふつうのファイルにするか、名前を直してから流してください。何も変えていません
+          when: not _tm_restart_only | bool and (_tm_unreadable.stdout | trim) != ''
+
+        # Nginx の新しい設定の中身（ひな形の Windows の改行（CR）を消してから、空欄を埋める）
+        - name: 3 Nginx の新しい設定の中身を作る
+          ansible.builtin.set_fact:
+            _tm_nginx_conf_text: >-
+              {{ lookup('ansible.builtin.file', _tm_nginx_template_path)
+                 | regex_replace('\r', '')
+                 | replace('${BACKEND_ORIGIN}', 'http://127.0.0.1:8080') }}
+          when: not _tm_restart_only | bool
+
+        # 新しい設定を、本番の場所に置く前に確かめる（I3）。/etc/nginx を一時フォルダーに写し、写しの中の default.conf だけを
+        # 新しい中身にして nginx -t（文法の確かめ）をかける。本番の設定には触らないので、下見（--check）でも動かす。
+        # 通らなければ、新しい中身を外した写し（ほかのファイルだけ）でもう一度確かめ、誤りがひな形か、ほかのファイルかを見分ける。
+        # 一時フォルダーは最後に必ず消す（trap）。
+        # つなぎが切れて trap が動かなかった回の写しは、次の回の最初に片づける。そのとき、まだ使っている写し（下見の回は札を
+        # 取らないので、同時に動くことがある）を消さないよう、写しの中の「.inuse」を flock でつかんでいる間は消さない。
+        # 「片づける・写しを作る・.inuse をつかむ」までは、順番の札（/run の 8 番）を持ったまま 1 回ずつ行う。
+        # だから順番の札を取れた時点で、.inuse のない写しは「作りかけで止まった前の回の残り」と決まり、消してよい
+        # 終わりの数字：0＝通る／20＝ひな形の誤り／21＝ほかのファイルの誤り
+        - name: 3 新しい Nginx の設定を、本番に置く前に写しで確かめる
+          ansible.builtin.shell: |
+            set -u -o pipefail
+            exec 8>/run/taskmanagement-nginx-check.lock && flock -w 60 8 || { echo "順番の札（/run/taskmanagement-nginx-check.lock）を 60 秒待っても取れません"; exit 1; }
+            for old in /tmp/taskmanagement-nginx-check.*; do
+              [ -d "$old" ] && [ ! -L "$old" ] && [ "$(stat -c %u "$old")" = 0 ] || continue
+              if [ -e "$old/.inuse" ]; then
+                flock -n "$old/.inuse" rm -rf -- "$old" 2>/dev/null || true
+              else
+                rm -rf -- "$old"
+              fi
+            done
+            s=$(mktemp -d /tmp/taskmanagement-nginx-check.XXXXXX) || exit 1
+            trap 'rm -rf -- "$s"' EXIT
+            exec 9>"$s/.inuse.new" && flock 9 && mv -T "$s/.inuse.new" "$s/.inuse" || exit 1
+            # 自分の写しの .inuse をつかんだので、順番の札を手放す（ここから先は、ほかの回と同時に動いてよい）
+            exec 8>&-
+            cp -a /etc/nginx/. "$s/" || exit 1
+            # nginx.conf の中の /etc/nginx/ を写しの場所に置きかえる（conf.d/*.conf の読みこみも写しを向く）
+            sed -i "s#/etc/nginx/#$s/#g" "$s/nginx.conf" || exit 1
+            cat > "$s/conf.d/default.conf" || exit 1
+            if out=$(nginx -t -c "$s/nginx.conf" 2>&1); then exit 0; fi
+            : > "$s/conf.d/default.conf"
+            if nginx -t -c "$s/nginx.conf" >/dev/null 2>&1; then
+              printf '%s\n' "$out" | sed "s#$s/#/etc/nginx/#g"
+              exit 20
+            fi
+            printf '%s\n' "$out" | sed "s#$s/#/etc/nginx/#g"
+            exit 21
+          args:
+            executable: /bin/bash
+            stdin: "{{ _tm_nginx_conf_text }}"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_nginx_precheck
+          when: not _tm_restart_only | bool
+
+        - name: 3 新しい Nginx の設定が通らなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ ('Nginx のひな形（' ~ src_nginx_template ~ ' から作った設定）に誤りがあります')
+                 if _tm_nginx_precheck.rc == 20
+                 else ('ひな形ではなく、相手のほかの Nginx の設定ファイルに誤りがあります（手で変えたもの）'
+                       if _tm_nginx_precheck.rc == 21 else 'Nginx の設定を確かめる写しを作れませんでした') }}。
+              本番の設定は何も変えていません（動いている Nginx はそのまま）。nginx -t の答え：{{ _tm_nginx_precheck.stdout | trim }}
+          when: not _tm_restart_only | bool and _tm_nginx_precheck.rc != 0
+
+        # ここまで通った回だけが、相手を変える段に進める（I2。4〜13 段の最初で確かめる）
+        - name: 3 確かめを通ったと覚える
+          ansible.builtin.set_fact:
+            _tm_checked: "{{ _tm_lock_ok | default(false) }}"
+
+      rescue:
+        # ここまでは相手を何も変えていないので、この回が取った札だけを外してから止まる（決めたこと 12・I5）
+        - name: 止まる前に、この回の札を外す
+          ansible.builtin.shell: |
+            if grep -qxF {{ ('id=' ~ _tm_run_id) | quote }} {{ _tm_lock_path | quote }} 2>/dev/null; then
+              rm -f {{ _tm_lock_path | quote }}
+            fi
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: 止まる
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_result.msg | default('確かめの途中で失敗しました') }}"
+
+    # ======================================================================
+    # 4 段：工事中の印（設計書 4 章）
+    #   前の回の「仕上げ済みの印」がなければ、前の回は途中で止まった。抜けた再起動があるかもしれないので、
+    #   この回は変更がなくても必ずアプリと Nginx を起こし直す。そのあと印を消す（13 段でまた書く）
+    #   印を消す・書くのは「工事の記録」で、相手の形を変えたわけではないので changed にしない（2 回目を changed=0 にするため）
+    # ======================================================================
+    - name: 4 段 工事中の印
+      tags: [deploy]
+      block:
+        # 4〜13 段の最初に同じ確かめを置く（--start-at-task などで 0〜3 段を飛ばしたまま相手を変えない。I2）
+        - name: 4 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: &not_checked_msg >-
+              この回は 0〜3 段（札を取る・確かめ）を通っていません（--start-at-task・--step では流せません）。
+              入口の台本 ansible/deploy.sh から、タグなしか --tags restart で流してください
+          when: not (_tm_checked | default(false) | bool)
+
+        # 札がまだこの回のものか（決めたこと 22）。動いている回の札を手で消され、ほかの回が札を取ったまま重なると、
+        # この回がほかの回の確かめていないものを控えたり、印を書いたりする（I1・I5）。段ごとに頭で見て、ちがえば何も書かずに止まる。
+        # 見てから書くまでのすき間は残る（設計書 4 章「残った穴」）。札は外さない（もうこの回のものではないため）
+        - name: 4 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 4 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: &lock_lost_msg >-
+              札 {{ _tm_lock_path }} が、この回のものではなくなっています（途中で手で消され、ほかの回が取ったか、消されたまま）。
+              ほかの回と重ならないよう、ここで止まります（仕上げ済みの印・確かめ済みの設定は書きません。札にも触りません）。
+              流している回がないことを確かめてから、もう一度流してください
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 4 前の回の仕上げ済みの印を見る
+          ansible.builtin.stat:
+            path: "{{ _tm_done_path }}"
+          register: _tm_done_before
+
+        - name: 4 印がなければ、この回は必ず起こし直すと覚える
+          ansible.builtin.set_fact:
+            _tm_force_restart: "{{ not _tm_done_before.stat.exists }}"
+
+        # 下見（--check）では消さない（決めたこと 13：下見は相手を変えない）
+        - name: 4 印を消す（工事中）
+          ansible.builtin.file:
+            path: "{{ _tm_done_path }}"
+            state: absent
+          changed_when: false
+          when: _tm_done_before.stat.exists and not ansible_check_mode
+
+    # ======================================================================
+    # 5 段：アプリ専用の利用者（ログインできない・ホームを作らない。前の install.sh と同じ形）
+    # ======================================================================
+    - name: 5 段 アプリ専用の利用者
+      tags: [deploy]
+      block:
+        - name: 5 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 5 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 5 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        # 先にグループを作る（利用者を作るときに、OS の決まりで自動にできるのに任せない。どの相手でも同じ形にする）
+        - name: 5 グループ taskmanagement
+          ansible.builtin.group:
+            name: "{{ _tm_app_user }}"
+            system: true
+          register: _tm_app_group
+
+        # 下見（--check）で、まだグループがない相手（できたて）だと、グループを使う利用者・7 段の持ち主の確かめができない
+        # （下見ではグループを本当には作らないので、「そのグループはない」で失敗する）。
+        # 「予定を出せない」だけで相手の誤りではないので、そのことを出して、グループを使う所を飛ばす
+        - name: 5 下見で、まだグループがない相手のときの知らせ
+          ansible.builtin.debug:
+            msg: "下見：グループ {{ _tm_app_user }} がまだないので、利用者と 7 段（値のファイル）の予定は出せません（流すと作られます）"
+          when: ansible_check_mode and _tm_app_group is changed
+
+        # 手でシェルを変えられていても nologin に戻す（T-70）
+        - name: 5 利用者 taskmanagement
+          ansible.builtin.user:
+            name: "{{ _tm_app_user }}"
+            group: "{{ _tm_app_user }}"
+            system: true
+            create_home: false
+            shell: /sbin/nologin
+          when: not (ansible_check_mode and _tm_app_group is changed)
+
+    # ======================================================================
+    # 6 段：アプリの置き場所（jar と起動の台本。設計書 3.9：root:root）
+    #   copy は相手の一時ファイルに送ってから入れかえるので、送っている途中で止まっても、壊れた app.jar は残らない（T-72）
+    # ======================================================================
+    - name: 6 段 アプリの置き場所
+      tags: [deploy]
+      block:
+        - name: 6 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 6 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 6 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 6 置き場所 /opt/taskmanagement
+          ansible.builtin.file:
+            path: "{{ _tm_app_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: 6 jar を置く（app.jar）
+          ansible.builtin.copy:
+            src: "{{ _tm_jar_found.files[0].path }}"
+            dest: "{{ _tm_app_dir }}/app.jar"
+            owner: root
+            group: root
+            mode: "0644"
+          register: _tm_jar_copy
+
+        - name: 6 起動の台本を置く（start.sh）
+          ansible.builtin.copy:
+            src: "{{ _tm_start_sh_path }}"
+            dest: "{{ _tm_app_dir }}/start.sh"
+            owner: root
+            group: root
+            mode: "0755"
+          register: _tm_start_sh_copy
+
+    # ======================================================================
+    # 7 段：値のファイル（DB の住所と金庫の場所。パスワードそのものではない。設計書 3.9：root:taskmanagement）
+    #   中身を記録に出さない（場面 N-9・T-57）：no_log で、-v でも --diff でも中身・差分を出さない
+    # ======================================================================
+    - name: 7 段 値のファイル
+      tags: [deploy]
+      block:
+        - name: 7 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 7 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 7 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 7 置き場所 /etc/taskmanagement
+          ansible.builtin.file:
+            path: "{{ _tm_env_dir }}"
+            state: directory
+            owner: root
+            group: "{{ _tm_app_user }}"
+            mode: "0750"
+          when: not (ansible_check_mode and _tm_app_group is changed)
+
+        - name: 7 app.env を置く（中身は記録に出さない）
+          ansible.builtin.copy:
+            content: |
+              DB_HOST={{ db_host }}
+              DB_SECRET_ARN={{ db_secret_arn }}
+            dest: "{{ _tm_env_dir }}/app.env"
+            owner: root
+            group: "{{ _tm_app_user }}"
+            mode: "0640"
+          diff: false
+          no_log: true
+          register: _tm_env_copy
+          when: not (ansible_check_mode and _tm_app_group is changed)
+
+    # ======================================================================
+    # 8 段：systemd の設定（設計書 3.9：root:root 644）
+    #   daemon-reload と enable は毎回（場面 N-3：unit を書いたあと止まった回があっても、次の回で必ず読み直す）
+    # ======================================================================
+    - name: 8 段 systemd の設定
+      tags: [deploy]
+      block:
+        - name: 8 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 8 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 8 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 8 unit がもうあるかを見る（下見の判断に使う）
+          ansible.builtin.stat:
+            path: "{{ _tm_unit_dest }}"
+          register: _tm_unit_before
+
+        - name: 8 unit を置く
+          ansible.builtin.copy:
+            src: "{{ _tm_unit_path }}"
+            dest: "{{ _tm_unit_dest }}"
+            owner: root
+            group: root
+            mode: "0644"
+          register: _tm_unit_copy
+
+        # 読み直しは「相手の形」を変えないので changed にしない（毎回動かしても 2 回目は changed=0）
+        - name: 8 systemd に unit を読み直させる（毎回）
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          changed_when: false
+          when: not ansible_check_mode
+
+        # 下見で unit がまだない相手（できたて）だと、systemd が「そのサービスはない」で失敗するので、知らせて飛ばす（流すと置かれる）
+        - name: 8 下見で、まだ unit がない相手のときの知らせ
+          ansible.builtin.debug:
+            msg: "下見：unit がまだないので、自動起動（enable）と 11 段の起動の予定は出せません（流すと置かれます）"
+          when: ansible_check_mode and not _tm_unit_before.stat.exists
+
+        # 手で disable にされていても戻す（T-77）。起こすのは 11 段
+        - name: 8 起動のときに自動で動くようにする
+          ansible.builtin.systemd_service:
+            name: taskmanagement
+            enabled: true
+          when: not (ansible_check_mode and not _tm_unit_before.stat.exists)
+
+        # 11 段で使う：アプリを再起動するか（6〜8 段で何か変わった、または 4 段で「必ず」になった）
+        - name: 8 アプリを再起動するかを決めておく
+          ansible.builtin.set_fact:
+            _tm_app_restart_needed: >-
+              {{ (_tm_force_restart | bool)
+                 or (_tm_jar_copy is changed) or (_tm_start_sh_copy is changed)
+                 or (_tm_env_copy is changed) or (_tm_unit_copy is changed) }}
+
+    # ======================================================================
+    # 9 段：画面のファイル（dist の中身と、/usr/share/nginx/html の中身をそろえる。設計書 3.9：root:root 755・644）
+    #   rsync は使わない（本物の EC2 に入っていない）。Ansible に最初からある部品だけで、次の順にそろえる
+    #     ① 手元と相手の中身の一覧を取る。画面の記録（1 つのファイル html-state.list）を読み、残す前の版を決めて、
+    #        置く前に記録を書く（「これから置く版」と「残す前の版」。まだ「済み」の行はない）
+    #     ② 先に消すのは、リンクと、種類のちがうもの（同じ名前で、フォルダーとファイルが逆）だけ
+    #        （リンクの先に書きこむと html の外を書きかえるため・種類がちがうと置けないため）
+    #     ③ フォルダーを 755 にそろえる → ④ index.html 以外のファイルを、① の一覧から 1 つずつ 644 で置く
+    #     ⑤ 最後に index.html を置く
+    #     ⑥ 置いたあとの中身をもう一度見て、今の版にも残す前の版にもないものを消す（① の相手の一覧は使わない）
+    #     ⑦ 記録に「済み」の行を足す
+    #   「置いてから消す」順なので、途中で止まっても、古い index.html は古いファイルを、新しい index.html は新しいファイルを
+    #   見つけられ、画面が白くならない。次の回に同じ順でそろう（T-63）。Nginx はファイルを毎回読むので、読み直しは要らない。
+    #   1 つ前の版を残すのは、置きかえの瞬間に古い index.html を読んだ画面が、消えたばかりの古い JS を探して白くならないため
+    #   （決めたこと 23）。置くもの（④）と残すもの（⑥）は同じ ① の手元の一覧から決めるので、① のあとに dist が作り直されても、
+    #   一覧にないファイルを置いてから消す、ということが起きない。
+    #   残す前の版の決め方（記録は 1 つのファイルで、書くたびに丸ごと入れかわるので、半分だけ書けた記録はない）：
+    #     記録がない・形がちがう（空・見出しがない・知らない行）→ どの版が動いているかわからないので、相手にいまあるファイルを全部残す
+    #     「済み」で、これから置く版が記録の「今の版」と同じ → 記録の「残す前の版」のまま（何も消さない・何も書かない＝changed=0）
+    #     「済み」で、ちがう版 → 記録の「今の版」を残す（2 つ前の版が消える）
+    #     「済み」でない（前の回が ①〜⑦ の途中で止まった）→ 記録の「今の版」と「残す前の版」の両方を残す
+    #       （前の回がどこで止まったかわからず、どちらの index.html が動いているかわからないため）。同じ版なら「残す前の版」のまま
+    #   わからないときは多めに残す側に倒すので、動いている版のファイルを消すことはない（多めに残したものは、次の版の回で消える）
+    # ======================================================================
+    - name: 9 段 画面のファイル
+      tags: [deploy]
+      block:
+        - name: 9 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 9 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 9 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 9 手元の dist のファイルを見る
+          ansible.builtin.find:
+            paths: "{{ _tm_dist_dir }}"
+            recurse: true
+            hidden: true
+            file_type: file
+          delegate_to: localhost
+          become: false
+          register: _tm_dist_files
+
+        - name: 9 手元の dist のフォルダーを見る
+          ansible.builtin.find:
+            paths: "{{ _tm_dist_dir }}"
+            recurse: true
+            hidden: true
+            file_type: directory
+          delegate_to: localhost
+          become: false
+          register: _tm_dist_dirs
+
+        # 相手の html の中身（リンクはたどらない。リンクそのものが islnk として並ぶ）
+        - name: 9 相手の html の中身を見る
+          ansible.builtin.find:
+            paths: "{{ _tm_html_dir }}"
+            recurse: true
+            hidden: true
+            file_type: any
+          register: _tm_html_now
+
+        # 印と控えと画面の記録の置き場（設計書 3.9：root:root 755。10 段より前の、この段で記録を書くので、ここで作る）
+        - name: 9 印と控えの置き場 /var/lib/taskmanagement-deploy
+          ansible.builtin.file:
+            path: "{{ _tm_state_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        # 画面の記録（1 つのファイル。1 行目は見出し、「c 名前」＝今の版のファイル、「p 名前」＝残す前の版のファイル、
+        # 最後の「# done」＝その回が ⑦ まで済んだ印）。ない・読めないときは「形がちがう」と同じに扱う（決め方は上の段の説明）
+        - name: 9 画面の記録を読む
+          ansible.builtin.slurp:
+            src: "{{ _tm_state_dir }}/html-state.list"
+          failed_when: false
+          register: _tm_html_record
+
+        - name: 9 手元の一覧を相手の場所での名前にし、記録を分ける
+          vars:
+            _tm_lines: "{{ (_tm_html_record.content | default('') | b64decode).splitlines() }}"
+          ansible.builtin.set_fact:
+            _tm_rec_head: "# 9 段が置いた画面のファイル（c＝今の版、p＝残す前の版、# done＝済み。設計書 3.9・決めたこと 23）"
+            _tm_rec_lines: "{{ _tm_lines }}"
+            _tm_local_files: "{{ _tm_dist_files.files | map(attribute='path') | map('relpath', _tm_dist_dir) | list }}"
+            _tm_local_dirs: "{{ _tm_dist_dirs.files | map(attribute='path') | map('relpath', _tm_dist_dir) | list }}"
+            # 相手にいまあるファイル（フォルダーとリンクは除く）。名前に改行などのあるものは記録に書けないので入れない（⑥ で消える）
+            _tm_html_existing: >-
+              {{ _tm_html_now.files | rejectattr('isdir') | rejectattr('islnk') | map(attribute='path')
+                 | map('relpath', _tm_html_dir) | reject('search', '[\x00-\x1f\x7f]') | list }}
+
+        - name: 9 記録の今の版と残す前の版を取り出す
+          ansible.builtin.set_fact:
+            _tm_rec_c: "{{ _tm_rec_lines | select('match', '^c .') | map('regex_replace', '^c ', '') | list }}"
+            _tm_rec_p: "{{ _tm_rec_lines | select('match', '^p .') | map('regex_replace', '^p ', '') | list }}"
+
+        # 形が正しい記録：1 行目が見出し、2 行目から最後の 1 つ前までは「c 名前」「p 名前」だけ、最後の行は「c」「p」か「# done」。
+        # 「c」が 1 つもない記録は、この手順書が書かない形なので、形がちがうとみなす（今の版が空＝全部消す、にならないため）
+        - name: 9 記録の形を見る
+          ansible.builtin.set_fact:
+            _tm_rec_valid: >-
+              {{ (_tm_rec_lines | length > 1) and _tm_rec_lines[0] == _tm_rec_head and (_tm_rec_c | length > 0)
+                 and (_tm_rec_lines[1:-1] | reject('match', '^[cp] .') | list | length == 0)
+                 and (_tm_rec_lines[-1] is match('^[cp] .') or _tm_rec_lines[-1] == '# done') }}
+
+        - name: 9 残す前の版を決める
+          ansible.builtin.set_fact:
+            _tm_rec_done: "{{ _tm_rec_valid | bool and _tm_rec_lines | length > 1 and _tm_rec_lines[-1] == '# done' }}"
+            _tm_rec_same: "{{ _tm_rec_valid | bool and (_tm_local_files | sort) == (_tm_rec_c | sort) }}"
+
+        - name: 9 残すものの一覧を作る
+          ansible.builtin.set_fact:
+            _tm_keep_old: >-
+              {{ (_tm_html_existing if not _tm_rec_valid | bool
+                  else (_tm_rec_p if _tm_rec_same | bool
+                        else (_tm_rec_c if _tm_rec_done | bool else _tm_rec_c + _tm_rec_p))) | unique | sort }}
+
+        - name: 9 残すファイルの一覧を作る
+          ansible.builtin.set_fact:
+            _tm_keep_files: "{{ (_tm_local_files + _tm_keep_old) | unique | list }}"
+
+        # 置く前に記録を書く（「これから置く版」と「残す前の版」。「済み」の行はまだ書かない）。ここから ⑦ までのどこで止まっても、
+        # 次の回は「済み」がないのを見て、両方の版を残す。同じ版のやり直し（記録の「今の版」と同じ）のときは、記録はもう正しいので書かない。
+        # 記録は「工事の記録」なので changed にしない（4 段の印と同じ）。下見では書かない。copy は一時ファイルに書いてから名前を
+        # 付けかえるので、書きかけの記録は残らない（電源が落ちて中身が空になっても、「形がちがう」＝全部残す側に倒れる）
+        - name: 9 置く前に画面の記録を書く
+          ansible.builtin.copy:
+            content: |
+              {{ _tm_rec_head }}
+              {% for _tm_line in _tm_local_files | sort %}
+              c {{ _tm_line }}
+              {% endfor %}
+              {% for _tm_line in _tm_keep_old %}
+              p {{ _tm_line }}
+              {% endfor %}
+            dest: "{{ _tm_state_dir }}/html-state.list"
+            owner: root
+            group: root
+            mode: "0644"
+          changed_when: false
+          when: not _tm_rec_same | bool and not ansible_check_mode
+
+        - name: 9 リンクと、種類のちがうものを先に消す
+          vars:
+            _tm_rel: "{{ _tm_item.path | relpath(_tm_html_dir) }}"
+          ansible.builtin.file:
+            path: "{{ _tm_item.path }}"
+            state: absent
+          loop: "{{ _tm_html_now.files | sort(attribute='path') }}"
+          loop_control:
+            loop_var: _tm_item
+            label: "{{ _tm_item.path }}"
+          when: >-
+            _tm_item.islnk or
+            (_tm_item.isdir and _tm_rel in _tm_local_files) or
+            (not _tm_item.isdir and _tm_rel in _tm_local_dirs)
+
+        - name: 9 フォルダーを 755 にそろえる
+          ansible.builtin.file:
+            path: "{{ _tm_item }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          loop: "{{ [_tm_html_dir] + (_tm_local_dirs | map('regex_replace', '^', _tm_html_dir ~ '/') | sort) }}"
+          loop_control:
+            loop_var: _tm_item
+
+        # ① の一覧のファイルを 1 つずつ置く（フォルダーごとは置かない。置くものと ⑥ で残すものを同じ一覧にするため）。
+        # 一番上の index.html だけは最後（⑤）
+        - name: 9 index.html 以外を 644 で置く
+          ansible.builtin.copy:
+            src: "{{ _tm_dist_dir }}/{{ _tm_item }}"
+            dest: "{{ _tm_html_dir }}/{{ _tm_item }}"
+            owner: root
+            group: root
+            mode: "0644"
+          loop: "{{ _tm_local_files | reject('equalto', 'index.html') | sort }}"
+          loop_control:
+            loop_var: _tm_item
+
+        - name: 9 最後に index.html を置く
+          ansible.builtin.copy:
+            src: "{{ _tm_dist_dir }}/index.html"
+            dest: "{{ _tm_html_dir }}/index.html"
+            owner: root
+            group: root
+            mode: "0644"
+
+        # ⑥ は、置いたあとの中身をもう一度見てから決める。① の一覧を使い回すと、② で消して ④ で置き直した
+        # 「種類のちがうもの」（ファイルだった sub → フォルダーの sub）を、古い姿のまま「dist にない」と見て消してしまう（T-79）
+        - name: 9 置いたあとの相手の html の中身を見る
+          ansible.builtin.find:
+            paths: "{{ _tm_html_dir }}"
+            recurse: true
+            hidden: true
+            file_type: any
+          register: _tm_html_after
+
+        # 今の版にも残す前の版にもないファイルを消す。② のあとにできたリンクも消す（リンクそのものだけ。先はたどらない）。
+        # フォルダーは、dist にもなく、中に残すファイルが 1 つもないときだけ消す（記録にフォルダーを書かず、残すファイルから決める。
+        # 記録とフォルダーの食いちがいで、残すはずのファイルをフォルダーごと消すことがない）
+        - name: 9 相手にだけある古いものを消す
+          vars:
+            _tm_rel: "{{ _tm_item.path | relpath(_tm_html_dir) }}"
+          ansible.builtin.file:
+            path: "{{ _tm_item.path }}"
+            state: absent
+          loop: "{{ _tm_html_after.files | sort(attribute='path') }}"
+          loop_control:
+            loop_var: _tm_item
+            label: "{{ _tm_item.path }}"
+          when: >-
+            _tm_item.islnk or
+            (_tm_item.isdir and _tm_rel not in _tm_local_dirs and
+             (_tm_keep_files | select('search', '^' ~ (_tm_rel | regex_escape) ~ '/') | list | length == 0)) or
+            (not _tm_item.isdir and _tm_rel not in _tm_keep_files)
+
+        # ⑦ 記録に「済み」の行を足す（中身は ① で書いたものと同じ）。前の回も済みで同じ版なら、記録はもう正しいので書かない
+        - name: 9 画面の記録に済みと書く
+          ansible.builtin.copy:
+            content: |
+              {{ _tm_rec_head }}
+              {% for _tm_line in _tm_local_files | sort %}
+              c {{ _tm_line }}
+              {% endfor %}
+              {% for _tm_line in _tm_keep_old %}
+              p {{ _tm_line }}
+              {% endfor %}
+              # done
+            dest: "{{ _tm_state_dir }}/html-state.list"
+            owner: root
+            group: root
+            mode: "0644"
+          changed_when: false
+          when: not (_tm_rec_same | bool and _tm_rec_done | bool) and not ansible_check_mode
+
+    # ======================================================================
+    # 10 段：Nginx の設定（3 段で写しの中で確かめた中身を置く。設計書 3.9：root:root 644）
+    #   置いたあとの nginx -t は毎回（3 段の確かめのあとに、だれかがほかのファイルを変えた場合を、起こし直す前に見つける）
+    # ======================================================================
+    - name: 10 段 Nginx の設定
+      tags: [deploy]
+      block:
+        - name: 10 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 10 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 10 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 10 新しい設定を置く
+          ansible.builtin.copy:
+            content: "{{ _tm_nginx_conf_text }}\n"
+            dest: "{{ _tm_nginx_conf_dest }}"
+            owner: root
+            group: root
+            mode: "0644"
+          register: _tm_nginx_conf
+
+        # 下見では動かさない（置いていない設定を確かめても意味がないため。下見の確かめは 3 段の写しで済んでいる）
+        - name: 10 nginx -t で確かめる（毎回）
+          ansible.builtin.command: nginx -t
+          changed_when: false
+          failed_when: false
+          register: _tm_nginx_test
+          when: not ansible_check_mode
+
+        # ここで止まったときは、もう相手を変えたあとなので札は外さない（設計書 4 章の箇条書き）。
+        # 置いた設定は 3 段で確かめ済みなので、通らないのは、そのあとに変わったほかのファイルのため。Nginx は起こし直さないので、前の設定のまま返事を続ける
+        - name: 10 通らなければ止まる
+          ansible.builtin.fail:
+            msg: >-
+              置いたあとの nginx -t が通りません。置いた設定は 3 段で確かめ済みなので、3 段のあとに相手のほかの設定ファイルが変わりました。
+              Nginx は起こし直していないので、前の設定のまま返事をしています。nginx -t の答え：{{ _tm_nginx_test.stderr | trim }}
+          when: not ansible_check_mode and _tm_nginx_test.rc != 0
+
+    # ======================================================================
+    # 11 段：起こし直し（12 段の「起きるのを待つ」より前に済ませる。場面 N-1）
+    #   アプリ：6〜8 段で何か変わった・4 段で「必ず」・--tags restart のどれか → restart。それ以外は「動いている」にそろえるだけ（T-84）
+    #   Nginx ：10 段で変わった・4 段で「必ず」 → restart。それ以外は「動いている」にそろえるだけ。--tags restart では触らない（T-104）
+    #     reload ではなく restart にする：reload は合図を送るだけで、新しい設定で動けなくても systemd は成功を返す。
+    #     restart なら、新しい設定で起きられたかを systemd がそのまま答える（設定が変わった回だけ、画面が一瞬止まる）
+    #   起こし直す前の「起動の番号（InvocationID）」を覚えておき、12 段で「本当に起こし直したか」を確かめる（③）
+    # ======================================================================
+    - name: 11 段 起こし直し
+      tags: [deploy, restart]
+      block:
+        - name: 11 0〜3 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool)
+
+        - name: 11 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 11 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        # 12 段の確かめに使う：アプリ・Nginx を起こし直すはずか。
+        # ふつうの回は 4〜10 段の結果を「なければ偽」とはせず、そのまま使う（4〜10 段が飛ばされた回は、値がないので
+        # ここで止まり、起こし直しが抜けたまま印を書くことがない）。--tags restart の回は 4〜10 段の結果を使わない
+        - name: 11 起こし直すかを決める
+          ansible.builtin.set_fact:
+            _tm_app_expect_new: "{{ true if _tm_restart_only | bool else (_tm_app_restart_needed | bool) }}"
+            _tm_nginx_expect_new: >-
+              {{ false if _tm_restart_only | bool
+                 else (_tm_nginx_conf is changed or _tm_force_restart | bool) }}
+
+        # --tags restart では 4 段が動かないので、ここで印を消す（工事中にする）。
+        # 消さないと、再起動のあと起きずに止まったときも印が残り、次の回が「必ず起こし直す」にならない（4 段と同じ理由で changed にしない）
+        - name: 11 印を消す（restart のとき）
+          ansible.builtin.file:
+            path: "{{ _tm_done_path }}"
+            state: absent
+          changed_when: false
+          when: _tm_restart_only | bool and not ansible_check_mode
+
+        # 起動の番号（InvocationID）は、起こし直すたびに systemd が新しく付ける番号。
+        # systemd_service に名前だけを渡すと、何も変えずに今の状態（status）を返す
+        - name: 11 起こし直す前の起動の番号を覚える
+          ansible.builtin.systemd_service:
+            name: "{{ _tm_item }}"
+          loop: [taskmanagement, nginx]
+          loop_control:
+            loop_var: _tm_item
+          # status は項目が多い（起動の命令など）ので、-v でも出さない。使うのは InvocationID だけ
+          no_log: true
+          register: _tm_inv_before
+          when: not ansible_check_mode
+
+        # 下見で unit がまだない相手（できたて）だと、「そのサービスはない」で失敗するので飛ばす（8 段で知らせ済み）
+        - name: 11 アプリを再起動する・動かしておく
+          ansible.builtin.systemd_service:
+            name: taskmanagement
+            state: "{{ 'restarted' if _tm_app_expect_new | bool else 'started' }}"
+          when: not (ansible_check_mode and not (_tm_unit_before.stat.exists | default(true)))
+
+        # --tags restart は「アプリの再起動だけ」の手順なので、Nginx には手を付けない
+        # （Nginx が止まっていれば 12 段で止まり、Nginx の状態を出す＝設計書 6.2 の S8・T-89）
+        - name: 11 Nginx
+          when: not _tm_restart_only | bool
+          block:
+            - name: 11 Nginx を起こし直す・動かしておく
+              ansible.builtin.systemd_service:
+                name: nginx
+                state: "{{ 'restarted' if _tm_nginx_expect_new | bool else 'started' }}"
+
+          # 新しい設定で起きなければ、前に 12 段まで確かめが通った設定（13 段で控えたもの）に戻して起こし直し、止まる。
+          # 画面が止まったままにしないため。控えがない（まだ一度も仕上がっていない）ときは戻せないので、そのことを出す
+          rescue:
+            - name: 11 起きなかった理由を覚える
+              ansible.builtin.set_fact:
+                _tm_nginx_fail_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+            - name: 11 確かめ済みの設定があるかを見る
+              ansible.builtin.stat:
+                path: "{{ _tm_good_conf }}"
+              register: _tm_good_stat
+
+            # 戻すのに失敗しても（ディスクがいっぱいなど）、ここでは止めない。止めると、元の理由（新しい設定で起きなかった）が
+            # 隠れるため。下の「止まる」で、元の理由と、戻せなかったことの両方を出す（結果は _tm_good_restore に残る）
+            - name: 11 確かめ済みの設定に戻す
+              ansible.builtin.copy:
+                src: "{{ _tm_good_conf }}"
+                dest: "{{ _tm_nginx_conf_dest }}"
+                remote_src: true
+                owner: root
+                group: root
+                mode: "0644"
+              ignore_errors: true
+              register: _tm_good_restore
+              when: _tm_good_stat.stat.exists
+
+            # 失敗しても、下の「止まる」で理由を出すので、ここでは止めない（結果は _tm_nginx_retry に残る）
+            - name: 11 戻した設定で起こし直す
+              ansible.builtin.systemd_service:
+                name: nginx
+                state: restarted
+              ignore_errors: true
+              register: _tm_nginx_retry
+              when: _tm_good_stat.stat.exists and _tm_good_restore is succeeded
+
+            # Nginx がいま動いているかは、思いこみで書かず、実際に聞いて出す（restart の失敗の場所によっては、
+            # 古い Nginx が動いたままのこともあるため）。答えは active・inactive・failed など
+            - name: 11 Nginx がいま動いているかを聞く
+              ansible.builtin.command:
+                argv: [systemctl, is-active, nginx]
+              changed_when: false
+              failed_when: false
+              register: _tm_nginx_now
+
+            - name: 11 止まる
+              ansible.builtin.fail:
+                msg: >-
+                  新しい設定で Nginx が起きませんでした（{{ _tm_nginx_fail_msg | trim }}）。
+                  {{ ('まだ確かめ済みの設定がないので、戻せません')
+                     if not _tm_good_stat.stat.exists
+                     else (('確かめ済みの設定に戻すことにも失敗しました（' ~ (_tm_good_restore.msg | default('') | trim) ~ '）')
+                           if _tm_good_restore is failed
+                           else ('前に確かめ済みの設定に戻して起こし直しました（画面は前の設定で出ています）'
+                                 if _tm_nginx_retry is succeeded
+                                 else '前に確かめ済みの設定に戻しましたが、それでも起きません')) }}。
+                  いまの Nginx の状態：{{ _tm_nginx_now.stdout | default('') | trim | default('わかりません', true) }}。
+                  相手で「sudo systemctl status nginx」と「sudo journalctl -u nginx -n 50」を見てください。札と、仕上げ済みの印がないままです
+
+    # ======================================================================
+    # 12 段：起きたかの確かめ（毎回。聞くだけなので changed にしない。下見では動かさない）
+    #   ① Nginx 経由で /api/health が UP を返すまで、最大 health_wait_seconds 秒（timeout で、ちょうどで打ち切る＝T-87）
+    #   ② アプリが active で、8080 番を持っているのがアプリ本人（MainPID）であること
+    #      （ほかのプロセスが 8080 番を持っていると、古いプロセスが UP を返して「成功」に見えるため）
+    #   ③ 起こし直すはずだった回は、起動の番号（InvocationID）が 11 段の前と変わっていること（アプリと Nginx）
+    #   時計（起動の時刻とファイルの時刻）は使わない。時計が後ろへ飛んでも答えが変わらない
+    #   答えの終わりの数字：0＝よい／10＝UP にならない／11＝アプリ・Nginx がちがう（古いまま・別のプロセス・動いていない）
+    #   止まったときに出すのは、決めた項目（状態・結果・起こし直した回数）だけ。アプリの記録（journalctl）は出さない
+    #   （アプリの記録には DB の住所・金庫の場所が入るため。I4）
+    # ======================================================================
+    - name: 12 段 起きたかの確かめ
+      tags: [deploy, restart]
+      when: not ansible_check_mode
+      block:
+        - name: 12 0〜3 段と 11 段を通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: >-
+            not (_tm_checked | default(false) | bool) or
+            _tm_app_expect_new is not defined or _tm_inv_before is not defined or _tm_inv_before is skipped
+
+        - name: 12 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 12 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        - name: 12 health が UP になるのを待ち、動いているものを確かめる
+          vars:
+            _tm_before_app: "{{ _tm_inv_before.results[0].status.InvocationID | default('') }}"
+            _tm_before_nginx: "{{ _tm_inv_before.results[1].status.InvocationID | default('') }}"
+          ansible.builtin.shell: |
+            set -u -o pipefail
+            # ① UP を待つ（timeout が、上限ちょうどで中の問い合わせごと打ち切る）
+            if ! timeout {{ health_wait_seconds | int }} bash -c \
+                'until curl -fsS --max-time 5 http://127.0.0.1/api/health 2>/dev/null | grep -q "\"status\":\"UP\""; do sleep 1; done'; then
+              echo "{{ health_wait_seconds | int }} 秒たっても /api/health が UP になりません"
+              exit 10
+            fi
+            # ② 8080 番を持っているのがアプリ本人（MainPID。動いていなければ 0）で、アプリが動いている。
+            #    持ち主を先に見る（ほかのプロセスが持っていると、アプリは起き直しをくり返すので、「動いていない」より本当の理由を出す）
+            pid=$(systemctl show taskmanagement -p MainPID --value)
+            owners=$(ss -Htlnp 'sport = :8080' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u | tr '\n' ' ' | sed 's/ $//')
+            if [ "$owners" != "$pid" ]; then
+              echo "8080 番で返事をしているのは、このアプリ（pid $pid）ではありません（8080 番の持ち主：${owners:-なし}）"
+              exit 11
+            fi
+            if [ "$(systemctl show taskmanagement -p ActiveState --value)" != active ]; then
+              echo "アプリ（taskmanagement）が動いていません"
+              exit 11
+            fi
+            # ③ 起こし直すはずだった回は、起動の番号が変わっている
+            {% if _tm_app_expect_new | bool %}
+            if [ "$(systemctl show taskmanagement -p InvocationID --value)" = {{ _tm_before_app | quote }} ]; then
+              echo "アプリが起こし直されていません（起動の番号が 11 段の前と同じ。古いアプリのまま）"
+              exit 11
+            fi
+            {% endif %}
+            {% if _tm_nginx_expect_new | bool %}
+            if [ "$(systemctl show nginx -p InvocationID --value)" = {{ _tm_before_nginx | quote }} ]; then
+              echo "Nginx が起こし直されていません（起動の番号が 11 段の前と同じ。古い設定のまま）"
+              exit 11
+            fi
+            {% endif %}
+            echo "UP"
+          args:
+            executable: /bin/bash
+          changed_when: false
+          failed_when: false
+          register: _tm_health
+
+        - name: 12 だめならアプリと Nginx の状態を聞く
+          ansible.builtin.systemd_service:
+            name: "{{ _tm_item }}"
+          loop: [taskmanagement, nginx]
+          loop_control:
+            loop_var: _tm_item
+          failed_when: false
+          no_log: true
+          register: _tm_units_state
+          when: _tm_health.rc != 0
+
+        # 決めた項目だけを出す（status には起動の命令や環境の項目もあるので、全部は出さない。I4）
+        - name: 12 だめなら状態を出す
+          ansible.builtin.debug:
+            msg: >-
+              {{ _tm_item._tm_item }}：ActiveState={{ _tm_item.status.ActiveState | default('?') }}
+              SubState={{ _tm_item.status.SubState | default('?') }} Result={{ _tm_item.status.Result | default('?') }}
+              NRestarts={{ _tm_item.status.NRestarts | default('?') }} ExecMainStatus={{ _tm_item.status.ExecMainStatus | default('?') }}
+          loop: "{{ _tm_units_state.results }}"
+          loop_control:
+            loop_var: _tm_item
+            label: "{{ _tm_item._tm_item }}"
+          when: _tm_health.rc != 0
+
+        # ここで止まったときも札は外さない（もう相手を変えたあと。設計書 4 章の箇条書き）
+        - name: 12 だめなら止まる
+          ansible.builtin.fail:
+            msg: >-
+              {{ _tm_health.stdout | trim }}。上の状態（taskmanagement と nginx）を見てください。アプリの記録は DB の住所などが入るので、ここには出しません。
+              相手で「sudo journalctl -u taskmanagement -n 100」と「sudo systemctl status nginx」を見てください。
+              札と、仕上げ済みの印がないままなので、直したあと札を消して流すと、必ず起こし直します
+          when: _tm_health.rc != 0
+
+        - name: 12 確かめを通ったと覚える
+          ansible.builtin.set_fact:
+            _tm_verified: true
+
+    # ======================================================================
+    # 13 段：仕上げ（確かめ済みの設定を控え、仕上げ済みの印を書き、札を外す。下見では動かさない）
+    #   控え・印を書くのは「工事の記録」なので changed にしない（2 回目を changed=0 にするため。4 段と同じ）
+    # ======================================================================
+    - name: 13 段 仕上げ
+      tags: [deploy, restart]
+      when: not ansible_check_mode
+      block:
+        - name: 13 12 段の確かめを通ったか
+          ansible.builtin.fail:
+            msg: *not_checked_msg
+          when: not (_tm_checked | default(false) | bool) or not (_tm_verified | default(false) | bool)
+
+        - name: 13 札がまだこの回のものか
+          ansible.builtin.command:
+            argv: [grep, -qxF, "id={{ _tm_run_id }}", "{{ _tm_lock_path }}"]
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _tm_lock_mine
+          when: not ansible_check_mode
+
+        - name: 13 札がこの回のものでなければ止まる
+          ansible.builtin.fail:
+            msg: *lock_lost_msg
+          when: not ansible_check_mode and _tm_lock_mine.rc != 0
+
+        # 今の Nginx の設定は、12 段で「この設定で起きて UP」を確かめたもの。11 段で起きなかったときに戻す先にする。
+        # --tags restart では Nginx を起こし直していないので、控えない（手で変えた設定を「確かめ済み」にしないため。T-104）
+        - name: 13 確かめ済みの Nginx の設定を控える
+          ansible.builtin.copy:
+            src: "{{ _tm_nginx_conf_dest }}"
+            dest: "{{ _tm_good_conf }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0644"
+          changed_when: false
+          when: not _tm_restart_only | bool
+
+        - name: 13 仕上げ済みの印を書く
+          ansible.builtin.copy:
+            content: |
+              id={{ _tm_run_id }}
+              who={{ _tm_run_who }}
+            dest: "{{ _tm_done_path }}"
+            owner: root
+            group: root
+            mode: "0644"
+          changed_when: false
+
+        - name: 13 札を外す
+          ansible.builtin.shell: |
+            if grep -qxF {{ ('id=' ~ _tm_run_id) | quote }} {{ _tm_lock_path | quote }} 2>/dev/null; then
+              rm -f {{ _tm_lock_path | quote }}
+            fi
+          changed_when: false

@@ -53,7 +53,8 @@ jobs:
       # テストの DB は Testcontainers が Docker で用意する（GitHub のサーバーには Docker が最初から入っている）
       - run: ./gradlew check
 
-  # AWS の設計図（infra/）とデプロイの手順（deploy/）の品質チェック（イシュー #63）。AWS には何もしない（ファイルを読むだけ）
+  # AWS の設計図（infra/）とデプロイの手順（deploy/・ansible/）の品質チェック（イシュー #63・#73）。AWS には何もしない（ファイルを読むだけ）
+  # ジョブの名前は変えない（ルールセット protect-master の必須のチェックの名前と同じでないと、どの PR もマージできなくなる）
   # 道具は、手元と同じ版の公式の Docker イメージで動かす（版を固定して、勝手にルールが変わらないようにする）
   infra:
     name: infra（Terraform・TFLint・Trivy・ShellCheck）
@@ -80,4 +81,13 @@ jobs:
         run: docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:0.76.1 config --quiet --exit-code 1 infra
       # デプロイの手順（シェル）の校正係。GitHub のサーバーには ShellCheck が最初から入っている
       - name: ShellCheck
-        run: shellcheck deploy/*.sh
+        run: shellcheck deploy/*.sh ansible/deploy.sh ansible/practice/test.sh ansible/practice/fake-aws ansible/practice/fake-cloud-init
+      # Ansible の手順書の校正係（ansible/.ansible-lint の production の決まり）
+      # GitHub のサーバーの python3（3.12）に、使い捨ての置き場（venv）を作って入れる。
+      # 版は ansible/constraints-lint.txt の 1 か所で決める（ansible-lint が使う部品の版まで全部。あとで勝手に変わらないように）
+      - name: ansible-lint
+        working-directory: ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible-lint"
+          "$RUNNER_TEMP/ansible-lint/bin/pip" install --quiet -c constraints-lint.txt ansible-core ansible-lint
+          "$RUNNER_TEMP/ansible-lint/bin/ansible-lint" deploy.yml inventory/practice.yml

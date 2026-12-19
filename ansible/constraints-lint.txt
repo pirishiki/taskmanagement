@@ -1,0 +1,36 @@
+# ansible-lint と、それが使う部品の版（CI の infra と手元で同じ版にする。イシュー #73・設計書 8 章）
+#   CI：pip install -c ansible/constraints-lint.txt ansible-core ansible-lint
+#   作り方（2026-12-19。CI と同じ Python 3.12 の使い捨ての箱で）：
+#     docker run --rm python:3.12-slim sh -c "pip install ansible-core==<版> ansible-lint==<版> && pip freeze"
+#   版を上げるときは、上の作り方で全部を作り直す（1 つだけ上げると、ほかの部品と合わなくなることがある）
+ansible-compat==26.11.1
+ansible-core==2.20.1
+ansible-lint==26.1.1
+attrs==26.1.0
+black==26.12.0
+bracex==3.3
+cffi==2.1.1
+click==8.5.1
+cryptography==51.0.1
+distro==1.9.0
+filelock==4.6.2
+Jinja2==3.1.6
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+MarkupSafe==3.0.4
+mypy_extensions==1.2.0
+packaging==26.4
+pathspec==1.0.4
+platformdirs==4.16.0
+pycparser==3.12
+pytokens==0.4.1
+PyYAML==6.0.5
+referencing==0.37.0
+resolvelib==1.2.1
+rpds-py==2026.9.1
+ruamel.yaml==0.19.1
+ruamel.yaml.clib==0.2.15
+subprocess-tee==0.4.2
+typing_extensions==4.16.0
+wcmatch==13.0.1
+yamllint==1.38.0
